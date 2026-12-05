@@ -147,3 +147,40 @@ in the bundle, grouped:
 | Wizard | `get_wizard_status`, `start_wizard_scan`, `get_wizard_scan_progress` |
 | Window & notifications | `create_or_show_window_with_route`, `toggle_window_show`, `get_all_custom_notifications`, `mark_custom_notification_ready`, `dismiss_custom_notification`, `request_notification_permission`, `get_notification_permission_state`, `open_permission_dialog` |
 | Account, quota, usage (not reimplemented) | `get_account_status`, `get_account_profile`, `get_account_avatar`, `get_quota_status`, `get_current_month_usage`, `get_last_30_days_usage`, `get_available_feature_type`, `get_machine_id`, `check_client_update`, `list_activity_events` |
+
+## MCP client integrations
+
+The settings page lists 17 AI applications (front-end ids, in display
+order): `claude`, `codex`, `grok_build`, `cursor`, `vscode`,
+`cherry_studio`, `work_buddy`, `kimi_code`, `deepseek_harness`,
+`lm_studio`, `opencode`, `windsurf`, `antigravity`, `gemini_cli`,
+`copilot_cli`, `openclaw`, `hermes` (the host's key-client enum also
+names `claude_code`). Each integration writes one entry named after the
+server, pointing at the local streamable-HTTP endpoint with an
+`Authorization: Bearer <key>` header, and rewrites only `url` and the
+header later (when the port or key changes); entries it did not create,
+or that were edited in ways it cannot update safely, are refused with an
+explanation. Writes are atomic and fail if the file changed meanwhile.
+
+What the binary shows per client (config folder override variable →
+default folder → file; format and entry type):
+
+| Client | Location | Format / mechanism |
+| --- | --- | --- |
+| Claude Desktop | `<AppData>/Claude/claude_desktop_config.json` | JSON `mcpServers`, stdio entry running `mcp-proxy` |
+| Codex | `CODEX_HOME` → `~/.codex` → `config.toml` | TOML table `mcp_servers.<name>` with `url` and `http_headers` |
+| Grok Build | `GROK_HOME` → `~/.grok` → `config.toml` | TOML `mcp_servers` |
+| Cursor | `~/.cursor/mcp.json` | JSON `mcpServers` |
+| VS Code | `code`/`code-insiders`/`code-oss` CLI | `code --add-mcp <json>` (no file editing) |
+| Cherry Studio | deep link `cherrystudio://mcp/install?servers=…` | `streamableHttp` server |
+| WorkBuddy | `WORKBUDDY_CONFIG_DIR` / `CODEBUDDY_CONFIG_DIR` → `~/.workbuddy` | JSON |
+| Kimi Code | `KIMI_CODE_HOME` → `~/.kimi-code` | JSON, HTTP entry |
+| DeepSeek Harness | `DSH_HOME` → `~/.dsh` → `cordis.patch.yml` | YAML patch: an `insert` item `{id, name, config: {serverName, transport: streamable-http, url, headers: {Authorization}}}` for the `@deepseek-ai/dsh-mcp-client` plugin, with a "Managed by Gety" comment |
+| LM Studio | deep link `lmstudio://add_mcp?name=…&config=<base64>` | — |
+| OpenCode | `XDG_CONFIG_HOME` → `~/.config` → `opencode/opencode.json` | JSON `mcp.<name>` of type `remote` (`url`, `headers`, `oauth`) |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json` | JSON `mcpServers` |
+| Antigravity | under `~/.gemini/…/mcp_config.json` | JSON `mcpServers` |
+| Gemini CLI | `GEMINI_CLI_HOME` → `~/.gemini` → `settings.json` | JSON `mcpServers`, entry `{type: http, url, headers}` |
+| GitHub Copilot CLI | `COPILOT_HOME` → `~/.copilot` → `mcp-config.json` | JSON `mcpServers`, HTTP entry |
+| OpenClaw | `OPENCLAW_CONFIG_PATH` / `OPENCLAW_STATE_DIR` / `OPENCLAW_HOME` → `~/.openclaw/openclaw.json` (legacy `~/.clawdbot/clawdbot.json`) | JSON, HTTP entry with `transport` |
+| Hermes Agent | `HERMES_HOME` → `%LOCALAPPDATA%/hermes` → `config.yaml` (with `profiles` / `active_profile`) | YAML block mapping, `url` + `Authorization`, "Managed by Gety" comment |
