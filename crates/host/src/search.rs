@@ -200,6 +200,16 @@ impl Engine {
         let semantic_requested = p.semantic.unwrap_or(true) && want("semantic") && self.settings.bool("general.semantic.enabled");
         let q = gy_text::Query::parse(&p.query);
         let mut trace = Trace::new();
+        // The query embedding (a model run) goes on its own thread before
+        // the catalog lock is taken, alongside the title and content
+        // searches; only the vector scan needs the catalog (its filter).
+        let embedding = match &self.semantic {
+            Some(s) if semantic_requested && !p.query.trim().is_empty() && s.ready() => {
+                let (s, query) = (s.clone(), p.query.clone());
+                std::thread::Builder::new().name("gy-query-embed".into()).spawn(move || s.embed_query(&query)).ok()
+            }
+            _ => None,
+        };
 
         let cat = self.catalog.read().unwrap();
         let (scope, cscope) = self.scope_for(p, &cat)?;
@@ -231,7 +241,11 @@ impl Engine {
         let (semantics, semantic_status) = match &self.semantic {
             Some(s) if semantic_requested && !p.query.trim().is_empty() => {
                 if s.ready() {
-                    (s.search(&p.query, &admits, SEMANTIC_K).into_iter().map(|(k, _)| k).collect(), "included")
+                    let hits = match embedding.and_then(|h| h.join().ok()).flatten() {
+                        Some(v) => s.search_vector(&v, &admits, SEMANTIC_K),
+                        None => s.search(&p.query, &admits, SEMANTIC_K),
+                    };
+                    (hits.into_iter().map(|(k, _)| k).collect(), "included")
                 } else {
                     (Vec::new(), "not_ready")
                 }

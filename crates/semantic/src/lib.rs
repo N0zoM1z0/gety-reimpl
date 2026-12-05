@@ -293,9 +293,18 @@ impl SemanticIndex for Semantic {
     }
 
     fn search(&self, query: &str, filter: &(dyn Fn(u64) -> bool + Sync), k: usize) -> Vec<(u64, f32)> {
-        let Ok(mut v) = self.embed_texts(&[format!("{}{}", gy_embed::QUERY_PREFIX, query)]) else { return Vec::new() };
-        let Some(q) = v.pop() else { return Vec::new() };
-        self.store.search_docs(&q, k.max(1), MIN_SIMILARITY, filter, self.threads)
+        match self.embed_query(query) {
+            Some(q) => self.search_vector(&q, filter, k),
+            None => Vec::new(),
+        }
+    }
+
+    fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
+        self.embed_texts(&[format!("{}{}", gy_embed::QUERY_PREFIX, query)]).ok()?.pop()
+    }
+
+    fn search_vector(&self, vector: &[f32], filter: &(dyn Fn(u64) -> bool + Sync), k: usize) -> Vec<(u64, f32)> {
+        self.store.search_docs(vector, k.max(1), MIN_SIMILARITY, filter, self.threads)
     }
 
     fn progress(&self) -> SemanticProgress {

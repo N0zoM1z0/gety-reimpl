@@ -124,6 +124,17 @@ pub trait SemanticIndex: Send + Sync {
     fn delete(&self, key: u64);
     /// Best documents for a query: `(key, similarity)`, best first.
     fn search(&self, query: &str, filter: &(dyn Fn(u64) -> bool + Sync), k: usize) -> Vec<(u64, f32)>;
+    /// The query's vector, when the index can split [`search`](Self::search)
+    /// into embedding (run before the host takes its catalog lock) and
+    /// [`search_vector`](Self::search_vector).
+    fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
+        let _ = query;
+        None
+    }
+    fn search_vector(&self, vector: &[f32], filter: &(dyn Fn(u64) -> bool + Sync), k: usize) -> Vec<(u64, f32)> {
+        let _ = (vector, filter, k);
+        Vec::new()
+    }
     fn progress(&self) -> SemanticProgress;
     /// Whether vectors for `key` are stored or queued.
     fn contains(&self, key: u64) -> bool {
