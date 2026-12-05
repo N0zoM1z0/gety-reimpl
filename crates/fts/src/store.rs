@@ -202,6 +202,29 @@ pub fn read_exact_at(file: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     }
 }
 
+/// Reads `[pos, end)` of a file with positioned reads, as needed: a
+/// stream decoder pulls only the compressed bytes it decodes.
+struct RangeReader<'a> {
+    file: &'a File,
+    pos: u64,
+    end: u64,
+}
+
+impl Read for RangeReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min((self.end - self.pos) as usize);
+        if n == 0 {
+            return Ok(0);
+        }
+        read_exact_at(self.file, &mut buf[..n], self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+/// Compressed bytes read per request while streaming a block.
+const STREAM_READ: usize = 16 * 1024;
+
 /// Read-only view of a segment's document store. Blocks are read with
 /// positioned reads rather than through the mapping, so reading documents
 /// (snippets) does not grow the resident set.
@@ -256,15 +279,22 @@ impl<'a> StoreView<'a> {
         (le_u64(self.index, at), le_u32(self.index, at + 8), le_u32(self.index, at + 12))
     }
 
-    pub fn raw_block(&self, b: usize) -> io::Result<RawBlock> {
+    /// Block `b`'s extent in the store section, first document, document
+    /// count and uncompressed size.
+    fn extent(&self, b: usize) -> io::Result<(u64, u64, u32, u32, u32)> {
         let (off, first_doc, raw_len) = self.entry(b);
         let (end, next_doc, _) = self.entry(b + 1);
         if off > end || end > self.len || raw_len > i32::MAX as u32 {
             return Err(corrupt("document block out of range"));
         }
+        Ok((off, end, first_doc, next_doc.saturating_sub(first_doc), raw_len))
+    }
+
+    pub fn raw_block(&self, b: usize) -> io::Result<RawBlock> {
+        let (off, end, first_doc, n_docs, raw_len) = self.extent(b)?;
         let mut packed = vec![0u8; (end - off) as usize];
         read_exact_at(self.file, &mut packed, self.base + off)?;
-        Ok(RawBlock { packed, first_doc, n_docs: next_doc.saturating_sub(first_doc), raw_len })
+        Ok(RawBlock { packed, first_doc, n_docs, raw_len })
     }
 
     pub fn block(&self, b: usize) -> io::Result<Block> {
@@ -297,9 +327,9 @@ impl<'a> StoreView<'a> {
     /// cut). A block larger than the prefixes asked for (a large document
     /// has a block of its own) is decompressed only as far as they reach.
     pub fn with_doc_prefixes(&self, b: usize, docs: &[u32], max: usize, f: &mut PrefixFn) -> io::Result<()> {
-        let r = self.raw_block(b)?;
-        if (r.raw_len as usize) <= max.saturating_add(BLOCK_BYTES) {
-            let block = unpack(&r)?;
+        let (start, end, first_doc, n_docs, raw_len) = self.extent(b)?;
+        if (raw_len as usize) <= max.saturating_add(BLOCK_BYTES) {
+            let block = unpack(&self.raw_block(b)?)?;
             for (i, &d) in docs.iter().enumerate() {
                 let (fmt, pages, t) = block.doc(d.wrapping_sub(block.first_doc) as usize)?;
                 let cut = floor_char_boundary(t, max);
@@ -307,11 +337,14 @@ impl<'a> StoreView<'a> {
             }
             return Ok(());
         }
-        let mut dec = zstd::stream::read::Decoder::with_buffer(&r.packed[..])?;
+        // A large block (a large document has one of its own): decode it
+        // as a stream that reads only the compressed bytes it needs.
+        let packed = io::BufReader::with_capacity(STREAM_READ, RangeReader { file: self.file, pos: self.base + start, end: self.base + end });
+        let mut dec = zstd::stream::read::Decoder::with_buffer(packed)?;
         let mut head = [0u8; 4];
         dec.read_exact(&mut head)?;
         let n = u32::from_le_bytes(head) as usize;
-        if n != r.n_docs as usize || 4 + 4 * (n + 1) > r.raw_len as usize {
+        if n != n_docs as usize || 4 + 4 * (n + 1) > raw_len as usize {
             return Err(corrupt("document block has the wrong count"));
         }
         let mut offsets = vec![0u8; 4 * (n + 1)];
@@ -327,7 +360,7 @@ impl<'a> StoreView<'a> {
         };
         let mut spans = Vec::with_capacity(docs.len());
         for &d in docs {
-            let i = d.wrapping_sub(r.first_doc) as usize;
+            let i = d.wrapping_sub(first_doc) as usize;
             if i >= n || off(i) >= off(i + 1) {
                 return Err(corrupt("document block index out of range"));
             }
