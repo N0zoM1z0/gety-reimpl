@@ -44,8 +44,8 @@ Pitfalls observed:
 - Logs still go to `%LOCALAPPDATA%\ai.gety\logs`.
 - Unknown command-line arguments are handed to the GUI (and to an already
   running instance): only `--help` of known subcommands is ever invoked.
-- The free plan allows 100 CLI searches per month per profile; the oracle
-  budget is spent sparingly and never reset (see 05).
+- The free plan allows 100 CLI searches per month per profile; comparison
+  runs use a fresh profile each (`--fresh`, see 05).
 
 ## Clean-room policy
 

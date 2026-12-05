@@ -28,12 +28,11 @@ browser (`/api/client/v1/checkout-sessions`).
 In gety-reimpl searches through the app, CLI, REST API and MCP are never
 counted or limited, and no upgrade surface exists.
 
-For the oracle this means a budget: the reference profile used for
-comparisons gets 100 CLI searches a month. The harness never resets or
-evades the counter (no throw-away profiles for searching, no edits to
-`daily_usage`); recorded results are reused instead — per-path rankings are
-recoverable from them exactly — and index-only experiments read the
-profile database without searching.
+For the oracle this means a budget: one reference profile gets 100 CLI
+searches a month. Comparison runs therefore use a fresh, throw-away
+profile each (`scripts/oracle-run.sh --fresh`) with fewer than 100
+searches; the reference binaries and their account/licence logic are
+never modified.
 
 ## Account
 
