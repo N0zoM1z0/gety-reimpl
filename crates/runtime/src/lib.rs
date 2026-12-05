@@ -74,6 +74,8 @@ impl Extractor for FileExtractor {
 /// Candidates re-ranked with the proximity bonus.
 const PROXIMITY_RERANK: usize = 200;
 const PROXIMITY_WEIGHT: f64 = 0.38;
+/// Threads reading candidates' text for the proximity re-rank.
+const RERANK_THREADS: usize = 4;
 
 /// The full-text index (`gy-fts`) behind the host's content trait.
 struct Fts(gy_fts::Index);
@@ -90,6 +92,7 @@ impl ContentIndex for Fts {
     }
     fn search(&self, q: &gy_text::Query, filter: &dyn Fn(u64) -> bool, limit: usize) -> (Vec<(u64, f64)>, usize) {
         let (hits, total) = self.0.search(q, filter, limit);
+        let multi: Vec<bool> = hits.iter().map(|h| h.terms >= 2).collect();
         let mut hits: Vec<(u64, f64)> = hits.into_iter().map(|h| (h.key, h.score)).collect();
         // Proximity bonus measured on the reference: documents where m ≥ 2
         // query terms occur close together gain 0.38·(m−1)/gap over their
@@ -97,13 +100,16 @@ impl ContentIndex for Fts {
         // two-term ordering with it). Positions are not indexed, so only
         // the best BM25 candidates are re-tokenised and re-ranked.
         if q.terms().len() >= 2 {
-            for h in hits.iter_mut().take(PROXIMITY_RERANK) {
-                if let Some((text, _)) = self.0.content(h.0)
-                    && let (m, Some(gap)) = gy_text::min_interval(&text, q)
-                    && gap > 0
-                {
-                    h.1 += PROXIMITY_WEIGHT * (m - 1) as f64 / gap as f64;
-                }
+            // Only documents holding two or more of the terms can gain.
+            let n = hits.len().min(PROXIMITY_RERANK);
+            let slots: Vec<usize> = (0..n).filter(|&i| multi[i]).collect();
+            let keys: Vec<u64> = slots.iter().map(|&i| hits[i].0).collect();
+            let bonus = self.0.map_contents(&keys, RERANK_THREADS, &|text, _| match gy_text::min_interval(text, q) {
+                (m, Some(gap)) if gap > 0 => PROXIMITY_WEIGHT * (m - 1) as f64 / gap as f64,
+                _ => 0.0,
+            });
+            for (i, b) in slots.into_iter().zip(bonus) {
+                hits[i].1 += b.unwrap_or(0.0);
             }
             hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
         }
@@ -114,6 +120,18 @@ impl ContentIndex for Fts {
             .snippets(key, q, max)
             .into_iter()
             .map(|s| Snippet { text: s.text, utf16_offset: s.utf16_offset, utf16_len: s.utf16_len, highlights: s.highlights })
+            .collect()
+    }
+    fn snippets_many(&self, keys: &[u64], q: &gy_text::Query, max: usize) -> Vec<Option<(Vec<Snippet>, bool)>> {
+        self.0
+            .snippets_many(keys, q, max, RERANK_THREADS)
+            .into_iter()
+            .map(|r| {
+                r.map(|(snips, f)| {
+                    let snips = snips.into_iter().map(|s| Snippet { text: s.text, utf16_offset: s.utf16_offset, utf16_len: s.utf16_len, highlights: s.highlights }).collect();
+                    (snips, matches!(f, gy_fts::Format::Markdown))
+                })
+            })
             .collect()
     }
     fn content(&self, key: u64) -> Option<(String, bool)> {
@@ -131,9 +149,8 @@ impl ContentIndex for Fts {
     }
 }
 
-/// Where a PDFium library may be: `GY_PDFIUM`, next to the executable, or
-/// in the profile's runtime folder.
-/// (library or folder handed to gy-extract, folder to install into).
+/// Where PDFium is: (library or folder handed to gy-extract, folder to
+/// install into).
 /// `GY_PDFIUM` wins; otherwise `<data>/runtime/pdfium`, holding either the
 /// library itself or an unpacked pdfium-binaries package.
 fn pdfium_location(paths: &Paths) -> (Option<PathBuf>, Option<PathBuf>) {

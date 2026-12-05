@@ -174,6 +174,8 @@ pub fn idf(n_docs: u64, n_hit: u64) -> f64 {
 struct Cand {
     score: f64,
     key: DocKey,
+    /// Distinct query terms present in the document.
+    terms: u32,
 }
 
 impl PartialEq for Cand {
@@ -276,7 +278,7 @@ pub fn search(
     } else {
         top.heap.into_sorted_vec()
     };
-    (sorted.into_iter().map(|c| Hit { key: c.key, score: c.score }).collect(), total)
+    (sorted.into_iter().map(|c| Hit { key: c.key, score: c.score, terms: c.terms }).collect(), total)
 }
 
 /// BM25 contribution of one term (FTS5's expression and evaluation order,
@@ -346,7 +348,7 @@ impl Ctx<'_, '_> {
                 if (d as usize) < n && !(has_dead && self.dead.get(d)) {
                     let k = key(d);
                     if (self.filter)(k) {
-                        top.push(Cand { score: bm25(idf, tf, dl(d), self.avgdl), key: k });
+                        top.push(Cand { score: bm25(idf, tf, dl(d), self.avgdl), key: k, terms: 1 });
                     }
                 }
             });
@@ -398,11 +400,12 @@ impl Ctx<'_, '_> {
             let m = &mut mask[i * stride..(i + 1) * stride];
             let score = std::mem::replace(&mut acc[i], 0.0);
             let ok = !need_mask || self.plan.matches(m);
+            let terms = m.iter().map(|x| x.count_ones()).sum();
             m.fill(0);
             if ok {
                 let k = key(d);
                 if (self.filter)(k) {
-                    top.push(Cand { score, key: k });
+                    top.push(Cand { score, key: k, terms });
                 }
             }
         }
@@ -427,7 +430,7 @@ mod tests {
 
     #[test]
     fn candidate_order() {
-        let mut v = [Cand { score: 1.0, key: 5 }, Cand { score: 2.0, key: 9 }, Cand { score: 1.0, key: 3 }];
+        let mut v = [Cand { score: 1.0, key: 5, terms: 1 }, Cand { score: 2.0, key: 9, terms: 1 }, Cand { score: 1.0, key: 3, terms: 1 }];
         v.sort();
         assert_eq!(v.iter().map(|c| c.key).collect::<Vec<_>>(), [9, 3, 5]);
     }

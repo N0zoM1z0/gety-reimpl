@@ -362,3 +362,33 @@ fn randomized_against_model() {
         }
     }
 }
+
+#[test]
+fn map_contents_reads_every_source_once_per_block() {
+    let dir = TempDir::new("map-contents");
+    let idx = Index::open(dir.path()).unwrap();
+    // Enough text for several compressed blocks on disk, plus a few
+    // documents still in the write buffer.
+    let text = |k: u64| format!("document {k} {}", "lorem ipsum dolor sit amet ".repeat(80 + (k as usize % 7)));
+    for k in 0..300u64 {
+        idx.upsert(k, &text(k), if k % 2 == 0 { Format::Plain } else { Format::Markdown }).unwrap();
+    }
+    idx.commit().unwrap();
+    for k in 300..310u64 {
+        idx.upsert(k, &text(k), Format::Plain).unwrap();
+    }
+    let keys: Vec<u64> = vec![305, 7, 299, 999, 0, 150, 7, 308];
+    for threads in [1, 4] {
+        let got = idx.map_contents(&keys, threads, &|t, f| (t.len(), f));
+        for (k, g) in keys.iter().zip(&got) {
+            let want = idx.content(*k).map(|(t, f)| (t.len(), f));
+            assert_eq!(*g, want, "key {k}");
+        }
+        assert!(got[3].is_none());
+    }
+    // Hits report how many distinct query terms they contain.
+    let (h, _) = idx.search(&Query::parse("ipsum zzzmissing"), &|_| true, 5);
+    assert!(!h.is_empty() && h.iter().all(|x| x.terms == 1));
+    let (h, _) = idx.search(&Query::parse("ipsum dolor"), &|_| true, 5);
+    assert!(!h.is_empty() && h.iter().all(|x| x.terms == 2));
+}

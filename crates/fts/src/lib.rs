@@ -41,7 +41,7 @@
 //!   freezes it, writes it as a segment *without* blocking searches or
 //!   further writes, swaps it in and writes the manifest.
 //! * **Segment** (one file, written once, fsynced; see `segment.rs`):
-//!   - a document store: documents packed into ~64 KiB blocks, each block
+//!   - a document store: documents packed into ~16 KiB blocks, each block
 //!     compressed with zstd level 3, plus a block index; read with
 //!     positioned reads (not through the mapping), so serving snippets does
 //!     not grow the resident set;
@@ -152,6 +152,8 @@ impl Format {
 pub struct Hit {
     pub key: DocKey,
     pub score: f64,
+    /// Distinct query terms (text and prefix flag) the document contains.
+    pub terms: u32,
 }
 
 /// A highlighted excerpt of a document.
@@ -227,6 +229,13 @@ impl Source {
 struct Loc {
     src: u64,
     doc: u32,
+}
+
+/// Documents of one compressed block to read: (result slot, local doc).
+struct BlockReads {
+    seg: Arc<Segment>,
+    block: usize,
+    docs: Vec<(usize, u32)>,
 }
 
 struct Inner {
@@ -544,6 +553,67 @@ impl Index {
             }
         };
         seg.doc(doc).ok().map(|(f, t)| (t, Format::from_u8(f)))
+    }
+
+    /// `f` applied to the stored text of each of `keys` (`None` for unknown
+    /// keys), in order. Each compressed document block is read and
+    /// decompressed once, and blocks are spread over up to `threads`
+    /// threads — the cheap way to look at many documents' text at once.
+    pub fn map_contents<T: Send>(&self, keys: &[DocKey], threads: usize, f: &(dyn Fn(&str, Format) -> T + Sync)) -> Vec<Option<T>> {
+        let mut out: Vec<Option<T>> = (0..keys.len()).map(|_| None).collect();
+        // (source id, block) -> documents of that block to read.
+        let mut groups: FxHashMap<(u64, usize), BlockReads> = FxHashMap::default();
+        {
+            let g = self.read();
+            for (slot, key) in keys.iter().enumerate() {
+                let Some(loc) = g.keys.get(key) else { continue };
+                if loc.src == g.active.id {
+                    let (t, fmt) = g.active.text(loc.doc);
+                    out[slot] = Some(f(t, fmt));
+                    continue;
+                }
+                match g.sources.iter().find(|s| s.id == loc.src).map(|s| &s.kind) {
+                    Some(Kind::Frozen(m)) => {
+                        let (t, fmt) = m.text(loc.doc);
+                        out[slot] = Some(f(t, fmt));
+                    }
+                    Some(Kind::Disk(seg)) if loc.doc < seg.n_docs => {
+                        let b = seg.store().block_of(loc.doc);
+                        groups.entry((loc.src, b)).or_insert_with(|| BlockReads { seg: seg.clone(), block: b, docs: Vec::new() }).docs.push((slot, loc.doc));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let groups: Vec<BlockReads> = groups.into_values().collect();
+        let run = |part: &[BlockReads]| -> Vec<(usize, T)> {
+            let mut got = Vec::new();
+            for r in part {
+                let ids: Vec<u32> = r.docs.iter().map(|d| d.1).collect();
+                let _ = r.seg.store().with_docs(r.block, &ids, &mut |i, fmt, t| got.push((r.docs[i].0, f(t, Format::from_u8(fmt)))));
+            }
+            got
+        };
+        let threads = threads.clamp(1, 16).min(groups.len().div_ceil(4)).max(1);
+        let results: Vec<Vec<(usize, T)>> = if threads == 1 {
+            vec![run(&groups)]
+        } else {
+            let per = groups.len().div_ceil(threads);
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = groups.chunks(per).map(|part| sc.spawn(move || run(part))).collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            })
+        };
+        for (slot, v) in results.into_iter().flatten() {
+            out[slot] = Some(v);
+        }
+        out
+    }
+
+    /// Snippets (as [`Index::snippets`]) and the stored format of several
+    /// documents, reading each compressed block once, in parallel.
+    pub fn snippets_many(&self, keys: &[DocKey], q: &gy_text::Query, max: usize, threads: usize) -> Vec<Option<(Vec<Snippet>, Format)>> {
+        self.map_contents(keys, threads, &|text, format| (snippet::snippets(text, format, q, max), format))
     }
 
     /// Up to `max` snippets of `key` for `q`, best first; none when the

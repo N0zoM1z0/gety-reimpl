@@ -20,8 +20,10 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io;
 
-/// Target uncompressed block size.
-pub const BLOCK_BYTES: usize = 64 * 1024;
+/// Target uncompressed block size. Small enough that reading one
+/// document (snippets, the proximity re-rank) stays cheap: 16 KiB blocks
+/// read about three times faster than 64 KiB ones for ~8 % more space.
+pub const BLOCK_BYTES: usize = 16 * 1024;
 pub const INDEX_ENTRY: usize = 16;
 
 pub struct StoreWriter {
@@ -222,6 +224,17 @@ impl<'a> StoreView<'a> {
             if self.entry(mid).1 <= doc { lo = mid + 1 } else { hi = mid }
         }
         lo.saturating_sub(1)
+    }
+
+    /// Call `f` on each of `docs` (all in block `b`), decompressing the
+    /// block once.
+    pub fn with_docs(&self, b: usize, docs: &[u32], f: &mut dyn FnMut(usize, u8, &str)) -> io::Result<()> {
+        let block = self.block(b)?;
+        for (i, &d) in docs.iter().enumerate() {
+            let (fmt, t) = block.doc(d.wrapping_sub(block.first_doc) as usize)?;
+            f(i, fmt, t);
+        }
+        Ok(())
     }
 
     pub fn doc(&self, doc: u32) -> io::Result<(u8, String)> {
