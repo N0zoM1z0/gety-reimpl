@@ -97,11 +97,6 @@ impl Semantic {
         Ok(s)
     }
 
-    pub fn set_boost(&self, on: bool) {
-        self.boost.store(on, Ordering::SeqCst);
-        self.wake.notify_all();
-    }
-
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.wake.notify_all();
@@ -279,12 +274,21 @@ impl SemanticIndex for Semantic {
         SemanticProgress { done: self.store.counts().0 as u64, pending }
     }
 
+    fn contains(&self, key: u64) -> bool {
+        self.store.contains(key) || self.queue.lock().unwrap().1.contains_key(&key)
+    }
+
     fn ready(&self) -> bool {
         self.model_loaded() || self.load_error().is_none()
     }
 
     fn pause(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
+        self.wake.notify_all();
+    }
+
+    fn set_boost(&self, on: bool) {
+        self.boost.store(on, Ordering::SeqCst);
         self.wake.notify_all();
     }
 }

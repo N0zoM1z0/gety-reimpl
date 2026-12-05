@@ -235,7 +235,30 @@ impl Engine {
             }
         }
         self.enqueue(todo);
+        self.queue_missing_vectors();
         self.bump();
+    }
+
+    /// Documents whose text is indexed but whose vectors are missing (a new
+    /// or changed embedding model, a deleted vector store) go back to the
+    /// semantic queue.
+    fn queue_missing_vectors(&self) {
+        let (Some(sem), Some(content)) = (&self.semantic, &self.content) else { return };
+        if !self.settings.bool("general.semantic.enabled") {
+            return;
+        }
+        let policies = self.settings.policies();
+        let docs: Vec<(EntryId, String, bool)> = {
+            let cat = self.catalog.read().unwrap();
+            cat.doc_ids()
+                .filter(|&d| cat.state(d).has_text() && !sem.contains(d as u64))
+                .map(|d| (d, cat.name(d).to_string(), cat.kind(d).is_some_and(|k| policies.get(k).semantic)))
+                .collect()
+        };
+        for (d, title, full) in docs {
+            let text = content.content(d as u64).map(|(t, _)| t).unwrap_or_default();
+            sem.index(d as u64, &title, &text, full);
+        }
     }
 
     fn walk_source(&self, s: &SourceConfig) {

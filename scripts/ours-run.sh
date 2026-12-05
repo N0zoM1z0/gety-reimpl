@@ -6,6 +6,7 @@ set -euo pipefail
 # for tools/oracle/compare.py.
 #
 # Usage: ./scripts/ours-run.sh [--semantic] [-n N] [--corpus NAME] [--queries FILE] [--match-scope S] [--out NAME]
+#                              [--model-dir DIR]   (embedding model folder, e.g. the reference's gety-embed-v0)
 # A private profile in build/ours/home is used and removed afterwards.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,6 +17,7 @@ CORPUS_NAME=gy-oracle-corpus
 QUERIES=tools/oracle/queries.txt
 SCOPE=()
 NAME=ours
+MODEL_DIR=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --semantic) SEM=1 ;;
@@ -24,6 +26,7 @@ while [[ $# -gt 0 ]]; do
     --queries) QUERIES="$2"; shift ;;
     --match-scope) SCOPE=(--match-scope "$2"); shift ;;
     --out) NAME="$2"; shift ;;
+    --model-dir) MODEL_DIR="$2"; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -33,11 +36,19 @@ WINTEMP="$(cmd.exe /c 'echo %TEMP%' 2>/dev/null </dev/null | tr -d '\r')"
 CORPUS="$(wslpath -u "${WINTEMP}")/${CORPUS_NAME}"
 [[ -d "${CORPUS}" ]] || python3 -I tools/oracle/gen_corpus.py "${CORPUS}"
 
-cargo build --release -p gy-cli
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" nice -n 10 cargo build --release -p gy-cli
 GY="${ROOT_DIR}/target/release/gy"
 export GY_HOME="${ROOT_DIR}/build/ours/home"
 rm -rf "${GY_HOME}"
-mkdir -p build/ours
+mkdir -p build/ours "${GY_HOME}/data"
+if [[ -n "${MODEL_DIR}" ]]; then
+  python3 -I -c 'import json,sys; json.dump({"general": {"semantic": {"model_dir": sys.argv[1]}}}, open(sys.argv[2], "w"))' "${MODEL_DIR}" "${GY_HOME}/data/settings.json"
+elif [[ ${SEM} == 1 && -d re-cache/models/multilingual-e5-small ]]; then
+  # Reuse the cached default model instead of downloading it again.
+  mkdir -p "${GY_HOME}/data/models/multilingual-e5-small/onnx"
+  ln -sf "${ROOT_DIR}/re-cache/models/multilingual-e5-small/tokenizer.json" "${GY_HOME}/data/models/multilingual-e5-small/tokenizer.json"
+  ln -sf "${ROOT_DIR}/re-cache/models/multilingual-e5-small/onnx/model_quantized.onnx" "${GY_HOME}/data/models/multilingual-e5-small/onnx/model_quantized.onnx"
+fi
 "${GY}" serve --api-port 0 2>build/ours/serve.log &
 trap '"${GY}" stop >/dev/null 2>&1 || true' EXIT
 for _ in $(seq 50); do "${GY}" status >/dev/null 2>&1 && break; sleep 0.2; done

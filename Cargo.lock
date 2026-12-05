@@ -275,11 +275,16 @@ version = "0.1.0"
 dependencies = [
  "gy-catalog",
  "gy-connect",
+ "gy-embed",
  "gy-extract",
  "gy-fts",
  "gy-host",
+ "gy-infer",
+ "gy-net",
+ "gy-semantic",
  "gy-text",
  "serde_json",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

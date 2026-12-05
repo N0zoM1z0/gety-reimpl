@@ -6,9 +6,12 @@
 //! desktop app and `gy serve` go through here. Custom (Deno) connectors
 //! are attached with their scheduler (`gy-connect`).
 
-use gy_host::plug::{ContentIndex, Extracted, Extractor, Snippet};
+pub mod models;
+pub mod power;
+
+use gy_host::plug::{ContentIndex, Extracted, Extractor, SemanticIndex, Snippet};
 use gy_host::{Engine, Parts, Paths};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -102,11 +105,124 @@ fn pdfium_path(paths: &Paths) -> Option<std::path::PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+/// A sentence encoder on `gy-infer`: runs the ONNX graph and mean-pools
+/// `last_hidden_state` unless the graph already outputs a pooled
+/// `sentence_embedding` (sentence-transformers exports).
+struct OnnxEncoder {
+    model: gy_infer::Model,
+    dim: usize,
+    pooled: bool,
+    token_types: bool,
+}
+
+impl OnnxEncoder {
+    fn load(path: &Path, dim: usize) -> Result<OnnxEncoder, String> {
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
+        let model = gy_infer::Model::load_with(path, gy_infer::Options { threads, ..Default::default() }).map_err(|e| format!("{}: {e}", path.display()))?;
+        let pooled = model.outputs().iter().any(|o| o.name == "sentence_embedding");
+        let token_types = model.inputs().iter().any(|i| i.name == "token_type_ids");
+        Ok(OnnxEncoder { model, dim, pooled, token_types })
+    }
+}
+
+impl gy_semantic::Encoder for OnnxEncoder {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn embed(&self, b: &gy_embed::Batch) -> Result<Vec<Vec<f32>>, String> {
+        let shape = vec![b.batch, b.seq_len];
+        let mut inputs = vec![
+            ("input_ids", gy_infer::Tensor::I64 { shape: shape.clone(), data: b.input_ids.clone() }),
+            ("attention_mask", gy_infer::Tensor::I64 { shape: shape.clone(), data: b.attention_mask.clone() }),
+        ];
+        if self.token_types {
+            inputs.push(("token_type_ids", gy_infer::Tensor::I64 { shape, data: vec![0; b.batch * b.seq_len] }));
+        }
+        let out = self.model.run(&inputs).map_err(|e| e.to_string())?;
+        let want = if self.pooled { "sentence_embedding" } else { "last_hidden_state" };
+        let t = out.into_iter().find(|(n, _)| n == want).map(|(_, t)| t).ok_or_else(|| format!("the model has no {want} output"))?;
+        let gy_infer::Tensor::F32 { data, .. } = t else { return Err(format!("{want} is not f32")) };
+        if self.pooled {
+            Ok(data.chunks(self.dim).map(<[f32]>::to_vec).collect())
+        } else {
+            Ok(gy_embed::mean_pool_batch(&data, &b.attention_mask, b.batch, b.seq_len, self.dim))
+        }
+    }
+}
+
+/// The embedding model: `general.semantic.model_dir` (a folder with
+/// `tokenizer.json` and an ONNX graph, e.g. the reference's installed
+/// gety-embed-v0 read in place) or the default multilingual-e5-small,
+/// downloaded on first use. Returns (identity, tokenizer, graph, dim).
+fn model_files(paths: &Paths, settings: &gy_host::settings::Settings) -> (String, PathBuf, PathBuf, usize) {
+    let dir = settings.str("general.semantic.model_dir");
+    if !dir.is_empty() {
+        let d = PathBuf::from(&dir);
+        let graph = ["onnx/model_uint8.onnx", "onnx/model_quantized.onnx", "onnx/model.onnx", "model.onnx"]
+            .iter()
+            .map(|p| d.join(p))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| d.join("onnx/model.onnx"));
+        let dim = std::fs::read(d.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v["hidden_size"].as_u64())
+            .unwrap_or(384) as usize;
+        return (format!("dir:{}", graph.display()), d.join("tokenizer.json"), graph, dim);
+    }
+    let d = paths.models().join(models::E5_SMALL.dir);
+    ("multilingual-e5-small@761b726".into(), d.join("tokenizer.json"), d.join("onnx/model_quantized.onnx"), 384)
+}
+
+/// Open the vector store for `identity`; a store built with another model
+/// is discarded (its vectors are not comparable).
+fn open_semantic(paths: &Paths, identity: &str, dim: usize, loader: gy_semantic::Loader) -> std::io::Result<Arc<gy_semantic::Semantic>> {
+    let dir = paths.vectors();
+    let marker = dir.join("model.txt");
+    if std::fs::read_to_string(&marker).ok().as_deref() != Some(identity) && dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&marker, identity)?;
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 8);
+    gy_semantic::Semantic::start(&dir, dim, loader, threads)
+}
+
 /// The engines available in this build.
 pub fn parts(paths: &Paths) -> std::io::Result<Parts> {
     let opts = gy_extract::Options { pdfium: pdfium_path(paths), ..Default::default() };
     let content: Arc<dyn ContentIndex> = Arc::new(Fts(gy_fts::Index::open(&paths.fts())?));
-    Ok(Parts { extractor: Some(Arc::new(FileExtractor { opts })), content: Some(content), semantic: None })
+    let settings = gy_host::settings::Settings::open(&paths.settings());
+    let semantic: Option<Arc<dyn SemanticIndex>> = if settings.bool("general.semantic.enabled") {
+        let (identity, tok, graph, dim) = model_files(paths, &settings);
+        let custom = !settings.str("general.semantic.model_dir").is_empty();
+        let models_dir = paths.models();
+        let downloading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loader: gy_semantic::Loader = Box::new(move || {
+            if !custom && !models::present(&models_dir, &models::E5_SMALL) {
+                // Fetch the default model in the background; until then the
+                // semantic path reports "not ready".
+                if !downloading.swap(true, Ordering::SeqCst) {
+                    let (m, flag) = (models_dir.clone(), downloading.clone());
+                    std::thread::spawn(move || {
+                        if let Err(e) = models::ensure(&m, &models::E5_SMALL) {
+                            gy_host::engine::log(&format!("embedding model download failed: {e}"));
+                        }
+                        flag.store(false, Ordering::SeqCst);
+                    });
+                }
+                return Err("the embedding model is being downloaded".into());
+            }
+            let tokenizer = gy_embed::Tokenizer::from_file(&tok).map_err(|e| format!("{}: {e}", tok.display()))?;
+            let encoder = OnnxEncoder::load(&graph, dim)?;
+            Ok((tokenizer, Arc::new(encoder) as Arc<dyn gy_semantic::Encoder>))
+        });
+        Some(open_semantic(paths, &identity, dim, loader)? as Arc<dyn SemanticIndex>)
+    } else {
+        None
+    };
+    Ok(Parts { extractor: Some(Arc::new(FileExtractor { opts })), content: Some(content), semantic })
 }
 
 /// Open the default profile and run every front door until `gy stop`.
@@ -124,12 +240,44 @@ pub fn start(paths: Paths, api_port: Option<u16>, lan: bool) -> std::io::Result<
     let api = format!("http://127.0.0.1:{}/api/v1", addr.port());
     *engine.api_url.lock().unwrap() = Some(api.clone());
     gy_host::ipc::write_host_record(&engine, &endpoint, &api)?;
+    start_governor(&engine);
     // Watchers last: setting them up walks the folders (inotify needs a
     // watch per directory), the front doors must not wait for that.
     let e = engine.clone();
     std::thread::Builder::new().name("gy-watch-setup".into()).spawn(move || e.start_watchers())?;
     gy_host::engine::log(&format!("host ready: cli {endpoint}, api {api}, data {}", engine.paths.data.display()));
     Ok(engine)
+}
+
+/// The compute governor: semantic indexing pauses when asked to, and on
+/// battery power when the user prefers saving it; `boost` (AC power only)
+/// lifts the pacing until indexing is complete.
+fn start_governor(engine: &Arc<Engine>) {
+    let Some(sem) = engine.semantic.clone() else { return };
+    let weak = Arc::downgrade(engine);
+    std::thread::Builder::new()
+        .name("gy-governor".into())
+        .spawn(move || {
+            loop {
+                let Some(e) = weak.upgrade() else { return };
+                if e.stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                let battery = power::on_battery();
+                let mut boosting = e.boosting.load(Ordering::SeqCst);
+                let done = e.pending() == 0 && sem.progress().pending == 0;
+                if boosting && (battery || done) {
+                    e.boosting.store(false, Ordering::SeqCst);
+                    boosting = false;
+                }
+                let saver = battery && e.settings.bool("general.prefer_battery_saver_enabled");
+                sem.pause(e.paused.load(Ordering::SeqCst) || (saver && !boosting));
+                sem.set_boost(boosting);
+                drop(e);
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        })
+        .ok();
 }
 
 /// Block until a `host.shutdown` request (or `request_stop`), then save

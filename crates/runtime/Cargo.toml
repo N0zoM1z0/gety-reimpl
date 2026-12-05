@@ -12,9 +12,16 @@ gy-catalog.workspace = true
 gy-host.workspace = true
 gy-extract.workspace = true
 gy-fts.workspace = true
+gy-embed.workspace = true
+gy-infer.workspace = true
+gy-net.workspace = true
+gy-semantic.workspace = true
 gy-text.workspace = true
 gy-connect.workspace = true
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Power"] }
 
 [lints]
 workspace = true

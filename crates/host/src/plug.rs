@@ -65,9 +65,18 @@ pub trait SemanticIndex: Send + Sync {
     /// Best documents for a query: `(key, similarity)`, best first.
     fn search(&self, query: &str, filter: &(dyn Fn(u64) -> bool + Sync), k: usize) -> Vec<(u64, f32)>;
     fn progress(&self) -> SemanticProgress;
+    /// Whether vectors for `key` are stored or queued.
+    fn contains(&self, key: u64) -> bool {
+        let _ = key;
+        true
+    }
     /// Whether the model is loaded and queries can be answered.
     fn ready(&self) -> bool;
     fn pause(&self, paused: bool) {
         let _ = paused;
+    }
+    /// Run without pacing until told otherwise (`gy index boost`).
+    fn set_boost(&self, on: bool) {
+        let _ = on;
     }
 }

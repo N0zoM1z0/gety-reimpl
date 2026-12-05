@@ -38,6 +38,7 @@ gy-fs = { path = "crates/fs" }
 gy-ntfs = { path = "crates/ntfs" }
 gy-search = { path = "crates/search" }
 gy-text = { path = "crates/text" }
+gy-infer = { path = "crates/infer" }
 gy-fts = { path = "crates/fts" }
 gy-extract = { path = "crates/extract" }
 gy-embed = { path = "crates/embed" }
