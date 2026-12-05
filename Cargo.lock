@@ -186,6 +186,7 @@ version = "0.1.0"
 dependencies = [
  "chardetng",
  "encoding_rs",
+ "flate2",
  "libloading",
  "memchr",
  "quick-xml",
@@ -226,6 +227,13 @@ dependencies = [
  "serde",
  "serde_json",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "gy-infer"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
 ]
 
 [[package]]
