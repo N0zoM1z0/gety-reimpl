@@ -51,13 +51,16 @@ pub fn snippets(text: &str, format: Format, q: &Query, max: usize) -> Vec<Snippe
     let (mut buf, mut lower) = (String::new(), Vec::new());
     // Built once: `terms()` allocates and de-duplicates.
     let terms = q.terms();
+    let mut folded = String::new();
     while start < text.len() {
         let end = chunk_end(text, start);
         let chunk = &text[start..end];
         let mut any = false;
-        gy_text::for_each_term(chunk, &mut buf, &mut lower, |t| {
-            any = any || terms.iter().any(|qt| if qt.prefix { t.starts_with(qt.text.as_bytes()) } else { t == qt.text.as_bytes() });
-        });
+        if may_hold(chunk, &terms, &mut folded) {
+            gy_text::for_each_term(chunk, &mut buf, &mut lower, |t| {
+                any = any || terms.iter().any(|qt| if qt.prefix { t.starts_with(qt.text.as_bytes()) } else { t == qt.text.as_bytes() });
+            });
+        }
         if any {
             let mut found = snippets_whole(chunk, format, q, max);
             if !found.is_empty() {
@@ -86,12 +89,30 @@ fn chunk_end(text: &str, start: usize) -> usize {
     (start + CHUNK / 2..limit).rev().find(|&i| matches!(b[i], b' ' | b'\t'..=b'\r')).map(|i| i + 1).unwrap_or_else(|| crate::store::floor_char_boundary(text, limit).max(start + 1))
 }
 
+/// Whether `text` can hold a token matching one of `terms`. Every token
+/// of ASCII text is a lower-cased piece of it (letter and digit runs), so
+/// an ASCII text holding none of the terms as a substring, case folded,
+/// has no match: a vectorised substring search rules it out far faster
+/// than tokenising. Other text is assumed to match.
+fn may_hold(text: &str, terms: &[&gy_text::QueryTerm], folded: &mut String) -> bool {
+    if !text.is_ascii() {
+        return true;
+    }
+    folded.clear();
+    folded.push_str(text);
+    folded.make_ascii_lowercase();
+    terms.iter().any(|t| folded.contains(t.text.as_str()))
+}
+
 /// Snippets of `text` searched as a whole.
 fn snippets_whole(text: &str, format: Format, q: &Query, max: usize) -> Vec<Snippet> {
     if max == 0 || q.is_empty() {
         return Vec::new();
     }
     let terms = q.terms();
+    if !may_hold(text, &terms, &mut String::new()) {
+        return Vec::new();
+    }
     let mut present = vec![false; terms.len()];
     let mut toks: Vec<Tok> = Vec::new();
     let (mut bpos, mut upos) = (0usize, 0usize);
@@ -346,6 +367,25 @@ fn markdown_kept(text: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_filter_never_hides_a_match() {
+        let mut f = String::new();
+        let q = Query::parse("war résumé budg*");
+        let t = q.terms();
+        assert!(may_hold("The WAR ended.", &t, &mut f));
+        assert!(may_hold("Budgets were cut", &t, &mut f));
+        // Folded terms: "résumé" is searched as "resume".
+        assert!(may_hold("My RESUME", &t, &mut f));
+        assert!(!may_hold("Nothing to see here.", &t, &mut f));
+        // Non-ASCII text is always tokenised.
+        assert!(may_hold("Rien à voir.", &t, &mut f));
+        let cjk = Query::parse("预算");
+        assert!(!may_hold("no budget here", &cjk.terms(), &mut f));
+        // Long text whose only match is far in still gets its snippet.
+        let long = format!("{}the war began", "filler words here ".repeat(5000));
+        assert_eq!(snippets(&long, Format::Plain, &Query::parse("war"), 2).len(), 1);
+    }
 
     fn hl(s: &Snippet) -> Vec<String> {
         let u: Vec<u16> = s.text.encode_utf16().collect();

@@ -684,19 +684,24 @@ impl Index {
     /// compressed block once, in parallel.
     pub fn snippets_many(&self, keys: &[DocKey], q: &gy_text::Query, max: usize, threads: usize) -> Vec<Option<(Vec<Snippet>, Format, u32)>> {
         // The first chunk of every document; documents with no match there
-        // (long ones matching further on) are searched again over their
-        // first SNIPPET_SCAN bytes. Matches beyond that get no snippet:
-        // a page of results stays fast whatever the documents' size.
+        // (long ones matching further on) are searched again over longer
+        // prefixes, up to SNIPPET_SCAN bytes. Matches beyond that get no
+        // snippet: a page of results stays fast whatever the documents'
+        // size. The steps keep a match found early from costing the
+        // decompression of the whole SNIPPET_SCAN.
         let scan = |text: &str, format: Format, pages: &[u32], cut: bool| {
             let mut s = snippet::snippets(text, format, q, max);
             set_pages(&mut s, pages);
             (s, format, pages.len() as u32, cut)
         };
         let mut out = self.map_paged_prefixes(keys, threads, snippet::CHUNK, &scan);
-        let again: Vec<usize> = (0..keys.len()).filter(|&i| out[i].as_ref().is_some_and(|(s, _, _, cut)| s.is_empty() && *cut)).collect();
-        if !again.is_empty() {
+        for step in [SNIPPET_SCAN / 4, SNIPPET_SCAN] {
+            let again: Vec<usize> = (0..keys.len()).filter(|&i| out[i].as_ref().is_some_and(|(s, _, _, cut)| s.is_empty() && *cut)).collect();
+            if again.is_empty() {
+                break;
+            }
             let more_keys: Vec<DocKey> = again.iter().map(|&i| keys[i]).collect();
-            let more = self.map_paged_prefixes(&more_keys, threads, SNIPPET_SCAN, &scan);
+            let more = self.map_paged_prefixes(&more_keys, threads, step, &scan);
             for (i, r) in again.into_iter().zip(more) {
                 if r.is_some() {
                     out[i] = r;
