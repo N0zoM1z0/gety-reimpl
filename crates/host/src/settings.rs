@@ -15,7 +15,7 @@ pub fn defaults() -> Value {
     json!({
         "general": {
             "hotkey": "Alt+Space",
-            "language": "",
+            "language": "auto",
             "silent_startup": true,
             "thread_priority": "normal",
             "prefer_battery_saver_enabled": false,
@@ -40,6 +40,7 @@ pub fn defaults() -> Value {
 /// Keys `config list` shows, with allowed values for enumerations.
 const EXPOSED: &[(&str, &[&str])] = &[
     ("general.data_sharing_control", &["always_allow", "ask_every_time"]),
+    ("general.language", &["auto", "en", "zh-CN"]),
     ("general.thread_priority", &["low", "normal", "high"]),
     ("general.api_lan_access_enabled", &[]),
     ("general.api_port", &[]),
@@ -216,6 +217,9 @@ mod tests {
         assert!(!again.bool("general.ocr.enabled"));
         assert_eq!(again.filter_settings().exclude_exts, vec![".bak".to_string()]);
         assert!(again.list().iter().any(|(k, _, a)| k == "general.data_sharing_control" && a.len() == 2));
+        assert_eq!(again.str("general.language"), "auto");
+        assert_eq!(again.set("general.language", "zh-CN").unwrap(), json!("zh-CN"));
+        assert!(again.set("general.language", "fr").is_err());
         again.set_value("file_type_policies.image", json!({"enabled": false})).unwrap();
         assert!(!again.policies().get(gy_catalog::FileType::Image).enabled);
         let _ = std::fs::remove_file(&p);

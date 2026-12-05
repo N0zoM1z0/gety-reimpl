@@ -13,8 +13,11 @@
 //! ```
 //!
 //! `GY_APP_EXE` picks another executable, `GY_SELFTEST_CAPTURE=<png>` asks
-//! for a capture of the live window, `GY_KEEP_SELFTEST=1` keeps the
-//! temporary folder.
+//! for captures of the live windows (search, settings, wizard, image
+//! preview, zh-CN) next to that path, `GY_KEEP_SELFTEST=1` keeps the
+//! temporary folder, `GY_SELFTEST_SKIP=wizard,preview,image,drag,system,language`
+//! leaves groups of checks out (to see what they cost in memory). From WSL,
+//! name them in `WSLENV`.
 
 #![cfg(windows)]
 
@@ -211,7 +214,7 @@ fn selftest_on_a_private_desktop() {
         if let Some(c) = child.exit_code() {
             break Some(c);
         }
-        if t.elapsed() > Duration::from_secs(240) {
+        if t.elapsed() > Duration::from_secs(420) {
             break None;
         }
         std::thread::sleep(Duration::from_millis(200));

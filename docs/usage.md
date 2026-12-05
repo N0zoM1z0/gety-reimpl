@@ -11,10 +11,25 @@ clients work while it runs; `gy serve` runs the same host without a UI.
 also opens the search window. Starting it again while it runs only brings
 the running instance's search window up (one instance per profile).
 
+**First launch**: on a profile without sources the app asks what to index
+(*Choose what to index*): your Documents, Desktop and Downloads (ticked)
+and Pictures, every fixed drive as a whole-drive source (unticked), and
+*Add folder…* for anything else. *Index* adds the ticked places (a folder
+on a ticked drive is left to the drive); *Index*, *Skip* or closing the
+window answers it for good (`<profile>\app-state.json`). The tray entry
+*Choose what to index…* opens it again at any time; places already
+indexed are marked.
+
 **Tray menu** (right click; left click opens the search window): Open
 search · the indexing status (documents indexed, pending, semantic
-progress, errors) · Pause / Resume indexing · Add folder… · Settings… ·
-Open data folder · Quit.
+progress, errors) · Pause / Resume indexing · Add folder… · Choose what to
+index… · Settings… · Open data folder · Quit.
+
+**Language**: English or Simplified Chinese (`general.language`: `auto`
+follows the Windows display language, `en`, `zh-CN`); *Settings →
+General → Language* switches at once (the search window repaints, the
+settings window reopens, the data-sharing prompt and every window opened
+later follow).
 
 **Hotkey**: `general.hotkey` (default `Alt+Space`) shows the search window
 or hides it when it is in front. Accepted forms: `Alt+Space`,
@@ -36,6 +51,7 @@ loading and results come from titles and full text only.
 | `Ctrl+C` | Copy its path (with text selected in the query box: copy that text) |
 | `Ctrl+Shift+C` | Copy the file itself (paste into a folder or a mail) |
 | `Ctrl+P`, or `Space` in the list | Open / close the preview |
+| `F3` | System preview of the selected file (again: back to the text) |
 | `Tab` | Move between the query box and the list (typing in the list continues the query) |
 | `Alt+1` `Alt+2` `Alt+3` | Open the source / type / time filter |
 | `Shift+F10`, menu key | Context menu of the selected document |
@@ -44,7 +60,9 @@ loading and results come from titles and full text only.
 
 Mouse: a click selects, a double click opens, a right click shows our
 actions above the Explorer context menu; clicking a title opens the
-preview (or the file, see *Clicking a result title* below). The window
+preview (or the file, see *Clicking a result title* below). Dragging a
+result drops the file into Explorer, a mail or a chat window (copy or
+link, never move; the shell's data object with `CF_HDROP`). The window
 hides when it loses the focus.
 
 The **preview** (right side) shows the document's extracted text with the
@@ -55,6 +73,20 @@ in folder*. Until a document's text is extracted, plain-text files
 file itself. Long documents show a 60,000-character window around the
 first match.
 
+Images (`jpg`, `jpeg`, `png`, `tif(f)`, `bmp`, `webp`, `gif`, `avif`) are
+decoded with WIC (upright per their EXIF orientation), scaled to the pane
+(aspect kept, never enlarged beyond 2×) and shown above their recognised
+text; the header adds their pixel size. Formats without a WIC codec on
+the machine (AVIF, WebP need the Store extensions) say so. Only the
+selected image is kept in memory.
+
+*System preview* (button in the pane, `F3`) shows the file with the
+preview handler Windows has registered for its type — the one Explorer's
+preview pane uses (Office documents, PDFs, fonts, …). The handler runs out
+of process (`prevhost.exe`) in a child window of the pane and is unloaded
+when the selection changes or the window hides; without a registered
+handler the pane says so and keeps the text.
+
 ### Settings
 
 *Settings…* (tray menu or the gear in the search window):
@@ -62,9 +94,11 @@ first match.
 - **Sources**: the indexed folders with their document counts; *Add
   folder…*, *Remove* (the files stay on disk), *Rebuild*.
 - **Indexing**: OCR, semantic search, pause indexing.
-- **Search window**: the hotkey (applied at once) and what clicking a
-  result title does (`general.search_result_title_click_action`: show the
-  preview, or open the file).
+- **General**: the hotkey (applied at once), what clicking a result title
+  does (`general.search_result_title_click_action`: show the preview, or
+  open the file), the language (automatic, English, 简体中文) and data
+  sharing (`general.data_sharing_control`: *Always allow*, or *Ask every
+  time* an API or MCP client wants documents; see *Data sharing* below).
 - **API and MCP keys**: create a key (shown once, with *Copy*), list and
   remove keys; the REST and MCP addresses.
 - **Connect AI apps**: writes the gety-reimpl MCP server into
@@ -88,7 +122,8 @@ first match.
 
 The profile is `%APPDATA%\gety-reimpl` (`GY_HOME` moves it,
 `GY_DATA_DIR` moves only the data folder); the app logs to
-`<profile>\logs\app.log`.
+`<profile>\logs\app.log` and keeps its own small state (the wizard was
+answered) in `<profile>\app-state.json`.
 
 | Variable | Effect |
 | --- | --- |
@@ -102,17 +137,29 @@ Nothing below shows a window on the desktop:
 
 ```bash
 gety-reimpl.exe --screenshot out.png --query "budget" [--dark] [--scale 1.5] \
-    [--width 1000 --height 620] [--no-preview] [--select N] [--type Markdown] [--results response.json]
+    [--width 1000 --height 620] [--no-preview] [--select N] [--type Markdown] [--results response.json] \
+    [--lang auto|en|zh-CN]
+gety-reimpl.exe --screenshot wizard.png --wizard [--lang zh-CN]
 ./scripts/app-check.sh            # screenshots into build/app/ + the self-test below
 cargo test --release --target x86_64-pc-windows-gnu -p gy-app --test hidden_selftest -- --nocapture
 ```
 
 `--screenshot` renders the search window offscreen (WIC bitmap, no window)
-over the profile in `GY_HOME`. The self-test starts the app on a private,
-invisible desktop with temporary `GY_HOME`, `APPDATA` and `USERPROFILE`,
-drives the real windows with messages (no hotkey, no tray icon; file
-opens, Explorer and clipboard are recorded, not performed) and reports
-each check, the show latency and the memory use.
+over the profile in `GY_HOME`, in the profile's language or `--lang`;
+selecting an image result (`--select N`) shows the decoded image.
+`--wizard` captures the scope wizard with sample places: its native
+controls need a real window, which is created on a desktop made for the
+capture (never the visible one). The self-test starts the app on a
+private, invisible desktop with temporary `GY_HOME`, `APPDATA` and
+`USERPROFILE`, drives the real windows with messages (no hotkey, no tray
+icon; file opens, Explorer, clipboard and drags are recorded, not
+performed — a drag's data object is built and read back) and reports
+each check, the show latency and the memory use. It covers the wizard
+(temporary folders as candidates), the language switch, image previews,
+drag out and the system preview (the "no handler" path on `.hwpx`; the
+`.txt` handler when the machine has one). `GY_SELFTEST_CAPTURE=<png>`
+also captures the wizard, the image preview and the zh-CN window next to
+it.
 
 ## Host and command line
 
@@ -197,7 +244,8 @@ fetched on first use) and needs no platform OCR.
 
 ### Data sharing
 
-`gy config set general.data_sharing_control ask_every_time` makes every
+`gy config set general.data_sharing_control ask_every_time` (or *Ask every
+time* in *Settings → General*) makes every
 API or MCP request for document data (searches, document content) wait
 for a Yes/No prompt from the desktop app naming the client's key and the
 data asked for; unanswered prompts cancel the request after two minutes

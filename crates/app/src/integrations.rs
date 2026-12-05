@@ -128,13 +128,15 @@ pub enum Status {
 }
 
 impl Status {
+    /// The state in the UI's language.
     pub fn describe(&self) -> String {
+        use crate::i18n::{S, t, tf};
         match self {
-            Status::AppMissing => "not installed".into(),
-            Status::NotConnected => "not connected".into(),
-            Status::Connected => "connected".into(),
-            Status::Foreign => "has a \"gety\" entry not written by gety-reimpl (left alone)".into(),
-            Status::Unreadable(e) => format!("configuration unreadable: {e}"),
+            Status::AppMissing => t(S::ClientMissing).into(),
+            Status::NotConnected => t(S::ClientNotConnected).into(),
+            Status::Connected => t(S::ClientConnected).into(),
+            Status::Foreign => t(S::ClientForeign).into(),
+            Status::Unreadable(e) => tf(S::ClientUnreadable, &[e]),
         }
     }
 }

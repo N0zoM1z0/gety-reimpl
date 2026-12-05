@@ -6,6 +6,7 @@
 //! ─────────
 //! Pause indexing / Resume indexing
 //! Add folder…
+//! Choose what to index…  (the scope wizard)
 //! Settings…
 //! Open data folder
 //! ─────────
@@ -13,8 +14,9 @@
 //! ```
 
 use crate::app::{self, WM_APP_TRAY};
+use crate::i18n::{S, t};
 use crate::util::{WStr, post};
-use crate::{actions, searchwin, settingswin};
+use crate::{actions, searchwin, settingswin, wizard};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
@@ -28,6 +30,7 @@ pub const CMD_ADD_FOLDER: u32 = 1004;
 pub const CMD_SETTINGS: u32 = 1005;
 pub const CMD_DATA_FOLDER: u32 = 1006;
 pub const CMD_QUIT: u32 = 1007;
+pub const CMD_WIZARD: u32 = 1008;
 
 /// The application icon (resource 1), or the stock one.
 pub fn app_icon() -> HICON {
@@ -91,17 +94,18 @@ pub fn on_event(hwnd: HWND, ev: u32) {
 pub fn entries() -> Vec<Option<(u32, String, bool)>> {
     let shared = app::shared();
     let status = shared.status.lock().unwrap().clone();
-    let pause = if status.paused { "Resume indexing" } else { "Pause indexing" };
+    let pause = if status.paused { t(S::TrayResume) } else { t(S::TrayPause) };
     vec![
-        Some((CMD_OPEN, "Open search".into(), true)),
+        Some((CMD_OPEN, t(S::TrayOpen).into(), true)),
         Some((CMD_STATUS, status.text.clone(), false)),
         None,
         Some((CMD_PAUSE, pause.into(), shared.engine().is_some())),
-        Some((CMD_ADD_FOLDER, "Add folder…".into(), true)),
-        Some((CMD_SETTINGS, "Settings…".into(), true)),
-        Some((CMD_DATA_FOLDER, "Open data folder".into(), true)),
+        Some((CMD_ADD_FOLDER, t(S::TrayAddFolder).into(), true)),
+        Some((CMD_WIZARD, t(S::TrayWizard).into(), true)),
+        Some((CMD_SETTINGS, t(S::TraySettings).into(), true)),
+        Some((CMD_DATA_FOLDER, t(S::TrayDataFolder).into(), true)),
         None,
-        Some((CMD_QUIT, "Quit gety-reimpl".into(), true)),
+        Some((CMD_QUIT, t(S::TrayQuit).into(), true)),
     ]
 }
 
@@ -143,10 +147,11 @@ pub fn on_command(hwnd: HWND, id: u32) {
             app::dispatch(if paused { "index.resume" } else { "index.pause" }, serde_json::json!({}), |_| app::refresh_status());
         }
         CMD_ADD_FOLDER => {
-            if let Some(path) = actions::pick_folder(hwnd, "Add a folder to search") {
+            if let Some(path) = actions::pick_folder(hwnd, t(S::PickFolderTitle)) {
                 app::add_folder(hwnd, path, |_| settingswin::refresh());
             }
         }
+        CMD_WIZARD => wizard::show(),
         CMD_SETTINGS => settingswin::show(),
         CMD_DATA_FOLDER => app::open_data_folder(),
         CMD_QUIT => app::quit(),

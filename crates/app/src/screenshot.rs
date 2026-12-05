@@ -1,26 +1,34 @@
 //! `--screenshot <out.png> [--query q] [--dark] [--width w] [--height h]
-//! [--scale s] [--no-preview] [--select n] [--type T] [--results fixture.json]`
+//! [--scale s] [--no-preview] [--select n] [--type T] [--results fixture.json]
+//! [--lang auto|en|zh-CN] [--wizard]`
 //!
 //! Renders the search window offscreen into a WIC bitmap and writes a PNG.
 //! No window is created. The profile comes from `GY_HOME` (the default
 //! location otherwise); the engine is opened in-process without its front
 //! doors, indexes the profile's sources, runs the query through the same
-//! model and preview code as the window and draws with the same renderer.
-//! `--results` draws a recorded search response instead of running the
-//! query (rendering checks for snippets and badges).
+//! model and preview code as the window and draws with the same renderer
+//! (image results show their decoded image). `--results` draws a recorded
+//! search response instead of running the query (rendering checks for
+//! snippets and badges). `--lang` picks the UI language (default: the
+//! profile's `general.language`).
+//!
+//! `--wizard` captures the scope wizard instead, with sample places (no
+//! profile is opened): its native controls need a real window, so it is
+//! created on a desktop of its own, made for the capture and never shown
+//! on the user's screen.
 
+use crate::i18n::{self, S, t, tf};
 use crate::model::{self, Filters, TypeFilter};
-use crate::render::{self, DARK, Fonts, Frame, Geo, LIGHT, PreviewState};
-use crate::searchwin::{BASE_H, BASE_W, HINTS};
-use crate::util;
+use crate::render::{self, DARK, Fonts, Frame, Geo, LIGHT, PreviewState, SysView};
+use crate::searchwin::{BASE_H, BASE_W};
+use crate::{imaging, util};
 use gy_host::{Engine, Paths};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
-use windows::core::{Error, HSTRING, Interface, Result};
+use windows::core::{Error, Interface, Result};
 
 fn fail(msg: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, msg.to_string())
@@ -32,6 +40,18 @@ fn arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 pub fn run(args: &[String]) -> Result<i32> {
     let out = arg(args, "--screenshot").ok_or_else(|| fail("--screenshot needs an output path"))?;
+    let paths = Paths::default_location();
+    let lang = match arg(args, "--lang") {
+        Some(l) if !i18n::SETTING_VALUES.iter().any(|v| v.eq_ignore_ascii_case(l)) => return Err(fail(format!("unknown language {l} (auto, en, zh-CN)"))),
+        Some(l) => l.to_string(),
+        None => gy_host::settings::Settings::open(&paths.settings()).str("general.language"),
+    };
+    i18n::set(util::resolve_language(&lang));
+    if args.iter().any(|a| a == "--wizard") {
+        wizard_shot(out)?;
+        println!("wrote {out}: the scope wizard ({:?})", i18n::current());
+        return Ok(0);
+    }
     let query = arg(args, "--query").unwrap_or("");
     let dark = args.iter().any(|a| a == "--dark");
     let scale: f32 = arg(args, "--scale").and_then(|v| v.parse().ok()).unwrap_or(1.0);
@@ -41,10 +61,9 @@ pub fn run(args: &[String]) -> Result<i32> {
     let select: usize = arg(args, "--select").and_then(|v| v.parse().ok()).unwrap_or(0);
     let ty = match arg(args, "--type") {
         None => TypeFilter::All,
-        Some(t) => *TypeFilter::ALL.iter().find(|f| f.label().eq_ignore_ascii_case(t)).ok_or_else(|| fail(format!("unknown type filter {t}")))?,
+        Some(ty) => *TypeFilter::ALL.iter().find(|f| f.key().eq_ignore_ascii_case(ty)).ok_or_else(|| fail(format!("unknown type filter {ty}")))?,
     };
 
-    let paths = Paths::default_location();
     if util::profile_in_use(&paths) {
         return Err(fail(format!("gety-reimpl is running on {}; use another GY_HOME for screenshots", paths.base.display())));
     }
@@ -81,16 +100,17 @@ pub fn run(args: &[String]) -> Result<i32> {
     };
     let preview_scroll = state.doc().map_or(0.0, |d| render::initial_scroll(&geo, d));
     let status = model::status_line(&engine.status());
+    let ms = format!("{search_ms:.0}");
     let count = match page.total {
         _ if query.trim().is_empty() => String::new(),
-        0 => "No results".to_string(),
-        1 => format!("1 result · {search_ms:.0} ms"),
-        n => format!("{} results · {search_ms:.0} ms", model::group_digits(n as u64)),
+        0 => t(S::NoResults).to_string(),
+        1 => tf(S::OneResult, &[&ms]),
+        n => tf(S::Results, &[&model::group_digits(n as u64), &ms]),
     };
     let empty = if query.trim().is_empty() {
-        ("Search your documents".to_string(), format!("{status} · by name, content or meaning"))
+        (t(S::SearchYourDocs).to_string(), tf(S::StatusWays, &[&status]))
     } else {
-        ("No results".to_string(), format!("Nothing matches \u{201C}{}\u{201D} with the current filters.", query.trim()))
+        (t(S::NoResults).to_string(), tf(S::NothingMatches, &[&query.trim()]))
     };
     let frame = Frame {
         palette: if dark { DARK } else { LIGHT },
@@ -101,23 +121,26 @@ pub fn run(args: &[String]) -> Result<i32> {
         scroll,
         hover: None,
         list_focus: false,
-        chips: [("All sources", false), (filters.ty.label(), filters.ty != TypeFilter::All), ("Any time", false)],
+        chips: [(t(S::AllSources), false), (filters.ty.label(), filters.ty != TypeFilter::All), (t(S::TimeAny), false)],
         count: &count,
         notice,
         empty: Some((&empty.0, &empty.1)),
         status: &status,
-        hints: HINTS,
+        hints: t(S::Hints),
         preview: preview.then_some((&state, preview_scroll)),
+        image: None,
+        sys: SysView::Off,
         now,
         offset_secs: offset,
         border: true,
     };
     let factory = render::factory()?;
     let mut icons = crate::icons::Icons::new();
+    let mut frame = frame;
     // SAFETY: COM objects created and used locally on this thread; the
     // drawing calls sit between BeginDraw and EndDraw.
     unsafe {
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let wic = imaging::wic()?;
         let bitmap = wic.CreateBitmap(w as u32, h as u32, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -126,12 +149,20 @@ pub fn run(args: &[String]) -> Result<i32> {
             ..Default::default()
         };
         let rt = factory.CreateWicBitmapRenderTarget(&bitmap, &props)?;
+        let image = match state.doc().and_then(|d| d.image.as_ref()) {
+            Some(px) => Some(render::image_bitmap(&rt, px)?),
+            None => None,
+        };
+        frame.image = image.as_ref();
         rt.BeginDraw();
         let drawn = render::draw(&rt, &fonts, &frame, &mut icons);
         rt.EndDraw(None, None)?;
         let map = drawn?;
-        save_png(&wic, &bitmap.cast()?, w as u32, h as u32, out)?;
-        let p = state.doc().map(|d| format!("{} chars, {} highlights, scrolled to {:.0}px", d.text_len, d.highlights, preview_scroll));
+        imaging::save_png(&wic, &bitmap.cast()?, out)?;
+        let p = state.doc().map(|d| {
+            let img = d.image.as_ref().map(|i| format!(", image {}x{}", i.width, i.height)).unwrap_or_default();
+            format!("{} chars, {} highlights, scrolled to {:.0}px{img}", d.text_len, d.highlights, preview_scroll)
+        });
         println!(
             "wrote {out} ({}x{} px, scale {scale}): query {query:?}, {} results (total {}, semantic {:?}), {} rows drawn, preview: {}; index {index_ms:.0} ms, search {search_ms:.1} ms",
             w as u32,
@@ -147,26 +178,44 @@ pub fn run(args: &[String]) -> Result<i32> {
 }
 
 fn searchwin_preview(engine: &std::sync::Arc<Engine>, hit: &model::Hit, query: &str, geo: &Geo, fonts: &Fonts) -> PreviewState {
-    crate::searchwin::load_preview(Some(engine), hit, query, geo.preview_text_width(), geo.s, &fonts.dw)
+    crate::searchwin::load_preview(Some(engine), hit, query, geo.preview_text_width(), geo.s, &fonts.dw, geo.preview_image_box())
 }
 
-/// Encode a WIC bitmap source as PNG.
-fn save_png(wic: &IWICImagingFactory, source: &IWICBitmapSource, w: u32, h: u32, out: &str) -> Result<()> {
-    // SAFETY: COM objects created and used locally on this thread.
-    unsafe {
-        let stream: IWICStream = wic.CreateStream()?;
-        stream.InitializeFromFilename(&HSTRING::from(out), 0x4000_0000 /* GENERIC_WRITE */)?;
-        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        encoder.Initialize(&stream.cast::<IStream>()?, WICBitmapEncoderNoCache)?;
-        let mut frame: Option<IWICBitmapFrameEncode> = None;
-        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        let frame = frame.ok_or_else(|| fail("no PNG frame"))?;
-        frame.Initialize(None)?;
-        frame.SetSize(w, h)?;
-        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
-        frame.SetPixelFormat(&mut fmt)?;
-        frame.WriteSource(source, std::ptr::null())?;
-        frame.Commit()?;
-        encoder.Commit()
-    }
+/// Capture the scope wizard with sample places. The window is created on
+/// a thread that moved to a desktop made for this capture: nothing can
+/// reach the user's screen, whatever the window does.
+fn wizard_shot(out: &str) -> Result<()> {
+    use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop};
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    let out = out.to_string();
+    let lang = i18n::current();
+    let worker = std::thread::spawn(move || -> Result<()> {
+        i18n::set(lang);
+        let name = util::WStr::new(&format!("gy-app-shot-{}", std::process::id()));
+        // SAFETY: a new desktop for this thread only (it has no windows
+        // yet, so it may switch); closed below.
+        let desk = unsafe { CreateDesktopW(name.pcwstr(), windows::core::PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), 0x1000_0000 /* GENERIC_ALL */, None)? };
+        let result = (|| -> Result<()> {
+            // SAFETY: as above; COM for the common controls and WIC on this thread.
+            unsafe {
+                SetThreadDesktop(desk)?;
+                windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).ok()?;
+            }
+            let hwnd = crate::wizard::create(crate::scope::sample_candidates(), Vec::new(), true)?;
+            util::pump_for(Duration::from_millis(400));
+            let r = imaging::capture_window(hwnd, &out);
+            // SAFETY: our own window, on this thread.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            util::pump_for(Duration::from_millis(50));
+            r
+        })();
+        // SAFETY: the desktop opened above; this thread's windows are gone.
+        unsafe {
+            let _ = CloseDesktop(desk);
+        }
+        result
+    });
+    worker.join().map_err(|_| fail("the capture thread panicked"))?
 }

@@ -9,17 +9,24 @@
 //! The preview works the same way on its own worker, which also lays the
 //! text out with DirectWrite so the UI thread only draws.
 //!
+//! Image results are decoded on the preview worker too (WIC, scaled to the
+//! pane); only the current preview's pixels and bitmap are kept. A system
+//! preview handler (F3 or the pane's button) draws into a child window
+//! over the pane's body and is unloaded when the selection changes or the
+//! window hides. Dragging a row starts an OLE drag of the file.
+//!
 //! The state lives in a thread-local `RefCell`; window procedures borrow
 //! it with `try_borrow_mut` (re-entrant messages during modal loops are
-//! left to the default procedure), and modal UI — menus — runs outside
-//! any borrow.
+//! left to the default procedure), and modal UI — menus, drags, the
+//! cross-process calls of preview handlers — runs outside any borrow.
 
 use crate::app::Shared;
+use crate::i18n::{S, t, tf};
 use crate::icons::Icons;
 use crate::model::{self, Filters, Hit, Page, SemanticStatus, TimeFilter, TypeFilter};
-use crate::render::{self, DARK, Fonts, Frame, Geo, HitMap, LIGHT, Palette, PreviewState};
+use crate::render::{self, DARK, Fonts, Frame, Geo, HitMap, LIGHT, Palette, PreviewState, SysView};
 use crate::util::{WStr, from_wide, hwnd_of, log, post};
-use crate::{actions, settingswin};
+use crate::{actions, imaging, settingswin, syspreview};
 use gy_host::Engine;
 use gy_host::search::SearchParams;
 use std::cell::RefCell;
@@ -34,7 +41,7 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{EM_GETCUEBANNER, EM_GETSEL, EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -46,6 +53,8 @@ pub const WM_SW_PREVIEW: u32 = WM_APP + 21;
 /// A key for the window: `wparam` = virtual key, `lparam` = modifiers.
 pub const WM_SW_KEY: u32 = WM_APP + 22;
 const WM_SW_STATUS: u32 = WM_APP + 23;
+/// Unload the system preview handlers queued by `close_system_preview`.
+const WM_SW_UNLOAD: u32 = WM_APP + 24;
 pub const KEY_CTRL: isize = 1;
 pub const KEY_SHIFT: isize = 2;
 pub const KEY_ALT: isize = 4;
@@ -62,7 +71,6 @@ const PREVIEW_DELAY_MS: u32 = 60;
 /// Window size at 96 DPI.
 pub const BASE_W: f32 = 1000.0;
 pub const BASE_H: f32 = 620.0;
-pub const HINTS: &str = "↑↓ Select   Enter Open   Ctrl+Enter Show in folder   Ctrl+P Preview   Esc Close";
 
 static HWND_SW: AtomicIsize = AtomicIsize::new(0);
 
@@ -87,6 +95,8 @@ struct PreviewJob {
     query: String,
     width: f32,
     scale: f32,
+    /// The box an image is scaled into.
+    image_box: (f32, f32),
 }
 
 struct Backend {
@@ -122,6 +132,10 @@ fn search_worker(b: Arc<Backend>, rx: Receiver<SearchJob>, hwnd: isize) {
 }
 
 fn preview_worker(b: Arc<Backend>, rx: Receiver<PreviewJob>, hwnd: isize) {
+    // SAFETY: COM for WIC on this worker, for its lifetime.
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
     let dw = match render::dwrite() {
         Ok(d) => d,
         Err(e) => {
@@ -137,7 +151,7 @@ fn preview_worker(b: Arc<Backend>, rx: Receiver<PreviewJob>, hwnd: isize) {
             continue;
         }
         let engine = b.shared.engine();
-        let state = load_preview(engine.as_ref(), &job.hit, &job.query, job.width, job.scale, &dw);
+        let state = load_preview(engine.as_ref(), &job.hit, &job.query, job.width, job.scale, &dw, job.image_box);
         if job.seq != b.preview_latest.load(Ordering::SeqCst) {
             continue;
         }
@@ -146,16 +160,31 @@ fn preview_worker(b: Arc<Backend>, rx: Receiver<PreviewJob>, hwnd: isize) {
     }
 }
 
-/// Fetch, cut, highlight and lay out the preview of `hit` (worker side;
-/// also used by `--screenshot`).
-pub fn load_preview(engine: Option<&Arc<Engine>>, hit: &Hit, query: &str, width: f32, scale: f32, dw: &IDWriteFactory) -> PreviewState {
+/// Fetch, cut, highlight and lay out the preview of `hit`, and decode it
+/// when it is an image (worker side; also used by `--screenshot`).
+pub fn load_preview(engine: Option<&Arc<Engine>>, hit: &Hit, query: &str, width: f32, scale: f32, dw: &IDWriteFactory, image_box: (f32, f32)) -> PreviewState {
     let doc = engine.and_then(|e| e.get_doc(&hit.connector_id, &hit.doc_id, None, None, None).ok());
     let indexed = doc.as_ref().and_then(|d| d["content"].as_str()).is_some_and(|c| !c.trim().is_empty());
     let file_text = if indexed || hit.is_folder() { None } else { model::fallback_text(&hit.path) };
-    let data = model::preview_data(hit, doc.as_ref(), file_text, query, gy_host::local_offset_secs(model::now_unix()));
+    let mut data = model::preview_data(hit, doc.as_ref(), file_text, query, gy_host::local_offset_secs(model::now_unix()));
+    let image = (!hit.is_folder() && model::is_image_ext(&hit.extension())).then(|| imaging::decode_scaled(&hit.path, image_box.0, image_box.1));
+    match &image {
+        Some(Ok(d)) => {
+            let dims = format!("{}\u{00D7}{}", d.source.0, d.source.1);
+            data.meta = match data.meta.split_once(" · ") {
+                Some((ty, rest)) => format!("{ty} · {dims} · {rest}"),
+                None => format!("{} · {dims}", data.meta),
+            };
+        }
+        Some(Err(e)) => data.note = Some(tf(S::ImageUndecodable, &[&e.message().trim()])),
+        None => {}
+    }
     match render::build_preview(dw, scale, width, &data) {
-        Ok(d) => PreviewState::Ready(Box::new(d)),
-        Err(e) => PreviewState::Error(format!("Cannot show this document: {e}")),
+        Ok(mut d) => {
+            d.image = image.and_then(Result::ok).map(|d| d.pixels);
+            PreviewState::Ready(Box::new(d))
+        }
+        Err(e) => PreviewState::Error(tf(S::CannotShow, &[&e])),
     }
 }
 
@@ -171,6 +200,56 @@ enum Act {
     Menu(Hit, POINT),
     Filter(usize),
     Settings,
+    /// Open (or close) the system preview of the selected result.
+    SysPreview,
+    /// Drag the file out.
+    Drag(String),
+}
+
+/// The system preview of the pane.
+enum Sys {
+    Off,
+    /// Being loaded for the preview of this `(connector_id, doc_id)`.
+    Loading((String, String)),
+    Active(syspreview::Loaded),
+    /// Not available; the reason shows in the pane.
+    Note(String),
+}
+
+impl Sys {
+    fn view(&self) -> SysView<'_> {
+        match self {
+            Sys::Off => SysView::Off,
+            Sys::Loading(_) => SysView::Loading,
+            Sys::Active(_) => SysView::Active,
+            Sys::Note(n) => SysView::Note(n),
+        }
+    }
+}
+
+/// What loading a system preview needs, taken out of the window state.
+struct SysRequest {
+    key: (String, String),
+    path: String,
+    ext: String,
+    rect: RECT,
+    bg: u32,
+    fg: u32,
+}
+
+thread_local! {
+    /// Handlers waiting to be unloaded outside any state borrow.
+    static UNLOAD: RefCell<Vec<syspreview::Loaded>> = const { RefCell::new(Vec::new()) };
+}
+
+fn to_rect(r: D2D_RECT_F) -> RECT {
+    RECT { left: r.left.round() as i32, top: r.top.round() as i32, right: r.right.round() as i32, bottom: r.bottom.round() as i32 }
+}
+
+/// Pixels the mouse may move with the button down before a drag starts.
+fn drag_threshold() -> (f32, f32) {
+    // SAFETY: plain queries.
+    unsafe { (GetSystemMetrics(SM_CXDRAG).max(1) as f32, GetSystemMetrics(SM_CYDRAG).max(1) as f32) }
 }
 
 pub struct SearchWin {
@@ -210,6 +289,11 @@ pub struct SearchWin {
     preview_scroll: f32,
     /// `(connector_id, doc_id)` the preview shows (or is loading).
     preview_key: Option<(String, String)>,
+    /// The bitmap of the current preview's image: `(render target, preview seq, bitmap)`.
+    image_bmp: Option<(usize, u64, ID2D1Bitmap)>,
+    sys: Sys,
+    /// Row, x and y of a left-button press that may become a drag.
+    drag_from: Option<(usize, f32, f32)>,
     map: HitMap,
     visible: bool,
     in_modal: bool,
@@ -396,6 +480,7 @@ impl SearchWin {
                 self.semantic = SemanticStatus::Included;
                 self.preview = PreviewState::Empty;
                 self.preview_key = None;
+                self.close_system_preview();
                 self.invalidate();
                 return;
             }
@@ -424,6 +509,7 @@ impl SearchWin {
                 }
             }
             Ok(page) => {
+                self.close_system_preview();
                 self.hits = page.hits;
                 self.total = page.total;
                 self.semantic = page.semantic;
@@ -457,6 +543,7 @@ impl SearchWin {
             self.request(true);
         }
         if changed {
+            self.close_system_preview();
             self.schedule_preview();
         }
         self.invalidate();
@@ -511,8 +598,10 @@ impl SearchWin {
         self.backend.preview_latest.store(self.preview_seq, Ordering::SeqCst);
         self.preview = PreviewState::Loading;
         self.preview_key = Some(key);
+        self.image_bmp = None;
         let g = self.geo();
-        let _ = self.preview_tx.send(PreviewJob { seq: self.preview_seq, hit, query: self.query.clone(), width: g.preview_text_width(), scale: self.scale });
+        let job = PreviewJob { seq: self.preview_seq, hit, query: self.query.clone(), width: g.preview_text_width(), scale: self.scale, image_box: g.preview_image_box() };
+        let _ = self.preview_tx.send(job);
         self.invalidate();
     }
 
@@ -535,6 +624,8 @@ impl SearchWin {
             // Drop the layout: a closed preview holds no memory.
             self.preview = PreviewState::Empty;
             self.preview_key = None;
+            self.image_bmp = None;
+            self.close_system_preview();
         }
         self.scroll = self.geo().ensure_visible(&self.hits, self.selected, self.scroll);
         self.layout_edit();
@@ -546,18 +637,19 @@ impl SearchWin {
             return String::new();
         }
         if self.shown_seq != self.seq {
-            return "Searching…".into();
+            return t(S::Searching).into();
         }
+        let ms = format!("{:.0}", self.ms);
         match self.total {
-            0 => "No results".into(),
-            1 => format!("1 result · {:.0} ms", self.ms),
-            n => format!("{} results · {:.0} ms", model::group_digits(n as u64), self.ms),
+            0 => t(S::NoResults).into(),
+            1 => tf(S::OneResult, &[&ms]),
+            n => tf(S::Results, &[&model::group_digits(n as u64), &ms]),
         }
     }
 
     fn chips(&self) -> [(String, bool); 3] {
         let source = match &self.filters.source {
-            None => "All sources".to_string(),
+            None => t(S::AllSources).to_string(),
             Some(id) => {
                 let st = self.shared.status.lock().unwrap();
                 st.sources.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.clone())
@@ -573,26 +665,126 @@ impl SearchWin {
     fn empty_texts(&self) -> (String, String) {
         let status = self.shared.status.lock().unwrap().clone();
         if self.shared.engine().is_none() {
-            return ("Starting…".into(), "Opening the index".into());
+            return (t(S::StatusStarting).into(), t(S::OpeningIndex).into());
         }
         if let Some(e) = &self.error {
-            return ("Search failed".into(), e.clone());
+            return (t(S::SearchFailed).into(), e.clone());
         }
         if self.query.trim().is_empty() {
             if status.sources.is_empty() {
-                return ("Search your documents".into(), "Add a folder in Settings or from the tray menu to start indexing.".into());
+                return (t(S::SearchYourDocs).into(), t(S::AddFolderHint).into());
             }
-            return ("Search your documents".into(), format!("{} · by name, content or meaning", status.text));
+            return (t(S::SearchYourDocs).into(), tf(S::StatusWays, &[&status.text]));
         }
         if self.shown_seq != self.seq {
-            return ("Searching…".into(), String::new());
+            return (t(S::Searching).into(), String::new());
         }
-        ("No results".into(), format!("Nothing matches \u{201C}{}\u{201D} with the current filters.", self.query.trim()))
+        (t(S::NoResults).into(), tf(S::NothingMatches, &[&self.query.trim()]))
     }
 
     fn release_target(&mut self) {
         self.target = None;
+        self.image_bmp = None;
         self.icons.release();
+    }
+
+    /// The bitmap of the preview's image for `rt`: made once per preview
+    /// for the window's own target (`cache`), every time for others.
+    fn image_for(&mut self, rt: &ID2D1RenderTarget, cache: bool) -> Option<ID2D1Bitmap> {
+        if !self.preview_open {
+            return None;
+        }
+        let px = self.preview.doc()?.image.as_ref()?;
+        let id = rt.as_raw() as usize;
+        if let Some((tid, seq, b)) = &self.image_bmp
+            && cache
+            && *tid == id
+            && *seq == self.preview_seq
+        {
+            return Some(b.clone());
+        }
+        let b = render::image_bitmap(rt, px).map_err(|e| log(&format!("image bitmap: {e}"))).ok()?;
+        if cache {
+            self.image_bmp = Some((id, self.preview_seq, b.clone()));
+        }
+        Some(b)
+    }
+
+    /// Where a system preview handler draws now.
+    fn system_rect(&self) -> Option<RECT> {
+        self.geo().preview_system_rect().map(to_rect)
+    }
+
+    /// Start a system preview of the selected result (or close the open one).
+    fn begin_system_preview(&mut self) -> Option<SysRequest> {
+        if !matches!(self.sys, Sys::Off) {
+            self.close_system_preview();
+            return None;
+        }
+        let hit = self.selected_hit()?.clone();
+        if !self.preview_open {
+            self.toggle_preview();
+        }
+        // The pane must be on this result now, not after the preview delay.
+        self.request_preview();
+        let ext = hit.extension();
+        if hit.is_folder() || syspreview::handler_for(&ext).is_none() {
+            let what = if hit.is_folder() || ext.is_empty() { hit.title.text.clone() } else { ext };
+            self.sys = Sys::Note(tf(S::SysPreviewNone, &[&what]));
+            self.invalidate();
+            return None;
+        }
+        let rect = self.system_rect()?;
+        let key = (hit.connector_id.clone(), hit.doc_id.clone());
+        self.sys = Sys::Loading(key.clone());
+        self.invalidate();
+        Some(SysRequest { key, path: hit.path, ext, rect, bg: self.palette.panel, fg: self.palette.text })
+    }
+
+    /// The handler for `key` loaded (or not); returns it when it is no
+    /// longer wanted (the caller unloads it outside the borrow).
+    fn finish_system_preview(&mut self, key: (String, String), ext: String, r: Result<syspreview::Loaded, syspreview::Failure>) -> Option<syspreview::Loaded> {
+        let current = matches!(&self.sys, Sys::Loading(k) if *k == key) && self.preview_open && self.visible && self.preview_key.as_ref() == Some(&key);
+        let out = match r {
+            Ok(l) if current => {
+                if let Some(rc) = self.system_rect() {
+                    l.set_rect(rc);
+                }
+                self.sys = Sys::Active(l);
+                None
+            }
+            Err(f) if current => {
+                self.sys = Sys::Note(match f {
+                    syspreview::Failure::NoHandler => tf(S::SysPreviewNone, &[&ext]),
+                    syspreview::Failure::Failed(m) => tf(S::SysPreviewFailed, &[&m]),
+                });
+                None
+            }
+            stale => {
+                // Not wanted any more: never leave the pane "loading".
+                if matches!(&self.sys, Sys::Loading(k) if *k == key) {
+                    self.sys = Sys::Off;
+                }
+                stale.ok()
+            }
+        };
+        self.invalidate();
+        out
+    }
+
+    /// Back to the text preview: hide the handler's window now, unload it
+    /// soon (outside the state borrow).
+    fn close_system_preview(&mut self) {
+        match std::mem::replace(&mut self.sys, Sys::Off) {
+            Sys::Off => return,
+            Sys::Active(l) => {
+                l.hide();
+                UNLOAD.with(|u| u.borrow_mut().push(l));
+                post(self.hwnd, WM_SW_UNLOAD, 0, 0);
+            }
+            _ => {}
+        }
+        self.invalidate();
     }
 
     /// Release every rendering resource (the window is hidden).
@@ -601,6 +793,9 @@ impl SearchWin {
         if std::env::var_os("GY_APP_KEEP_FACTORY").is_none() {
             self.factory = None;
         }
+        // What the window used (result pages, previews, decoded images)
+        // is freed by now: give the heap's free pages back.
+        gy_host::engine::trim_heap();
     }
 
     fn ensure_target(&mut self) {
@@ -643,7 +838,7 @@ impl SearchWin {
         let t_target = t.elapsed();
         if let Some(rt) = self.target.clone() {
             let base: ID2D1RenderTarget = rt.cast().expect("an HWND render target is a render target");
-            if self.draw_to(&base).is_err() {
+            if self.draw_to(&base, true).is_err() {
                 self.release_target(); // device lost: recreate next time
             }
         }
@@ -671,7 +866,7 @@ impl SearchWin {
             if let Some(rt) = self.target.clone()
                 && let Ok(base) = rt.cast::<ID2D1RenderTarget>()
             {
-                let _ = self.draw_to(&base);
+                let _ = self.draw_to(&base, true);
             }
         }
         for ext in ["txt", "md", "pdf", "docx", "doc", "xlsx", "pptx", "html", "png", "jpg"] {
@@ -705,10 +900,10 @@ impl SearchWin {
             dc.BindDC(hdc, &RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 })?;
             dc
         };
-        self.draw_to(&rt.cast()?)
+        self.draw_to(&rt.cast()?, false)
     }
 
-    fn draw_to(&mut self, rt: &ID2D1RenderTarget) -> windows::core::Result<()> {
+    fn draw_to(&mut self, rt: &ID2D1RenderTarget, cache: bool) -> windows::core::Result<()> {
         {
             let count = self.count_text();
             let chips = self.chips();
@@ -716,6 +911,7 @@ impl SearchWin {
             let status = self.shared.status_text();
             let now = model::now_unix();
             let geo = self.geo();
+            let image = self.image_for(rt, cache);
             let frame = Frame {
                 palette: self.palette,
                 geo,
@@ -730,8 +926,10 @@ impl SearchWin {
                 notice: self.notice(),
                 empty: Some((&empty.0, &empty.1)),
                 status: &status,
-                hints: HINTS,
+                hints: t(S::Hints),
                 preview: self.preview_open.then_some((&self.preview, self.preview_scroll)),
+                image: image.as_ref(),
+                sys: self.sys.view(),
                 now,
                 offset_secs: gy_host::local_offset_secs(now),
                 border: !self.rounded,
@@ -827,6 +1025,8 @@ impl SearchWin {
         }
         self.visible = false;
         self.hover = None;
+        self.drag_from = None;
+        self.close_system_preview();
         // A hidden window holds no render target and no preview layout; the
         // factory (with its software device) goes too unless the window
         // comes back within five minutes: re-creating it costs 30–70 ms of
@@ -895,6 +1095,7 @@ impl SearchWin {
             }
             VK_SPACE if self.list_focus() => self.toggle_preview(),
             VK_F5 => self.request(false),
+            VK_F3 => return Some(Act::SysPreview),
             VK_APPS => return self.selected_hit().cloned().map(|h| Act::Menu(h, self.selected_row_point())),
             VK_F10 if shift => return self.selected_hit().cloned().map(|h| Act::Menu(h, self.selected_row_point())),
             _ if ctrl && vk == b'C' as u16 => {
@@ -938,6 +1139,9 @@ impl SearchWin {
             let p = self.selected_hit()?.path.clone();
             self.hide();
             return Some(Act::Reveal(p));
+        }
+        if map.system.is_some_and(|r| render::contains(&r, x, y)) {
+            return Some(Act::SysPreview);
         }
         let row = map.row_at(x, y)?;
         self.select(row.index);
@@ -995,9 +1199,15 @@ fn perform(hwnd: HWND, act: Act) {
         }
         Act::Settings => settingswin::show(),
         Act::Filter(i) => filter_menu(hwnd, i),
+        Act::SysPreview => system_preview(hwnd),
+        Act::Drag(p) => {
+            with(|s| s.in_modal = true);
+            actions::drag_out(hwnd, &p);
+            with(|s| s.in_modal = false);
+        }
         Act::Menu(hit, pt) => {
             with(|s| s.in_modal = true);
-            let extras = ["Open", "Show in folder", "Copy path", "Copy file", "Preview"];
+            let extras = [t(S::Open), t(S::ShowInFolder), t(S::CopyPath), t(S::CopyFile), t(S::Preview), t(S::SystemPreview)];
             let picked = actions::context_menu(hwnd, &hit.path, pt, &extras);
             with(|s| s.in_modal = false);
             match picked {
@@ -1022,9 +1232,43 @@ fn perform(hwnd: HWND, act: Act) {
                         }
                     });
                 }
+                Some(5) => {
+                    if with(|s| matches!(s.sys, Sys::Off)).unwrap_or(false) {
+                        system_preview(hwnd);
+                    }
+                }
                 _ => {}
             }
         }
+    }
+}
+
+/// F3, the pane's button: load the selected file's preview handler (the
+/// cross-process calls run outside the state borrow), or close it.
+fn system_preview(hwnd: HWND) {
+    let Some(Some(req)) = with(|s| s.begin_system_preview()) else { return };
+    // Show "Loading the system preview…" while the handler starts.
+    // SAFETY: painting our own window now.
+    unsafe {
+        let _ = UpdateWindow(hwnd);
+    }
+    let r = syspreview::load(hwnd, req.rect, &req.path, &req.ext, req.bg, req.fg);
+    if let Err(e) = &r {
+        log(&format!("system preview {}: {e:?}", req.path));
+    }
+    // A handler nobody wants any more (the selection moved meanwhile, or
+    // the window is gone) is unloaded right away.
+    let unwanted = with(|s| s.finish_system_preview(req.key, req.ext, r));
+    if let Some(Some(l)) = unwanted {
+        l.unload();
+    }
+}
+
+/// Unload the handlers closed since the last call (outside any borrow).
+fn unload_pending() {
+    let pending = UNLOAD.with(|u| std::mem::take(&mut *u.borrow_mut()));
+    for l in pending {
+        l.unload();
     }
 }
 
@@ -1060,7 +1304,7 @@ fn filter_menu(hwnd: HWND, which: usize) {
     let mut f = filters.clone();
     match which {
         0 => {
-            let mut items = vec!["All sources".to_string()];
+            let mut items = vec![t(S::AllSources).to_string()];
             items.extend(sources.iter().map(|(_, n)| n.clone()));
             let cur = filters.source.as_ref().and_then(|id| sources.iter().position(|(i, _)| i == id)).map_or(0, |p| p + 1);
             if let Some(i) = pick(hwnd, &items, cur, pt) {
@@ -1124,8 +1368,7 @@ pub fn create(shared: Arc<Shared>) -> windows::core::Result<()> {
             instance,
             None,
         )?;
-        let cue = crate::util::wide("Search documents by name, content or meaning…");
-        SendMessageW(edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
+        set_cue(edit);
         let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
         (hwnd, edit, rounded)
     };
@@ -1183,6 +1426,9 @@ pub fn create(shared: Arc<Shared>) -> windows::core::Result<()> {
         preview_seq: 0,
         preview_scroll: 0.0,
         preview_key: None,
+        image_bmp: None,
+        sys: Sys::Off,
+        drag_from: None,
         map: HitMap::default(),
         visible: false,
         in_modal: false,
@@ -1192,6 +1438,26 @@ pub fn create(shared: Arc<Shared>) -> windows::core::Result<()> {
     sw.apply_theme();
     SW.with(|s| *s.borrow_mut() = Some(sw));
     Ok(())
+}
+
+fn set_cue(edit: HWND) {
+    let cue = crate::util::wide(t(S::QueryCue));
+    // SAFETY: the string outlives the call (the control copies it).
+    unsafe {
+        SendMessageW(edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
+    }
+}
+
+/// The UI language changed: new cue text, preview texts and a repaint.
+pub fn language_changed() {
+    with(|s| {
+        set_cue(s.edit);
+        if s.preview_open {
+            s.preview_key = None;
+            s.request_preview();
+        }
+        s.invalidate();
+    });
 }
 
 pub fn show() {
@@ -1221,6 +1487,8 @@ pub fn toggle() {
 }
 
 pub fn destroy() {
+    with(|s| s.close_system_preview());
+    unload_pending();
     let hwnd = with(|s| s.hwnd);
     if let Some(h) = hwnd {
         // SAFETY: destroying our own window.
@@ -1283,6 +1551,18 @@ pub struct Snapshot {
     /// Whether the Direct2D factory (and its device) is alive.
     pub rendering: bool,
     pub filters: Filters,
+    /// Size of the preview's decoded image.
+    pub preview_image: Option<(u32, u32)>,
+    /// Where the last frame drew the preview's image.
+    pub image_rect: Option<(f32, f32, f32, f32)>,
+    /// `off`, `loading`, `active` or `note: <reason>`.
+    pub system_preview: String,
+    /// Row index with its rectangle and its title's (last frame).
+    pub rows: Vec<(usize, [f32; 4], [f32; 4])>,
+    /// Texts the window shows: chips, count and the edit's cue.
+    pub chips: Vec<String>,
+    pub count: String,
+    pub cue: String,
 }
 
 pub fn snapshot() -> Option<Snapshot> {
@@ -1304,7 +1584,36 @@ pub fn snapshot() -> Option<Snapshot> {
         warmed: s.warmed,
         rendering: s.factory.is_some(),
         filters: s.filters.clone(),
+        preview_image: s.preview.doc().and_then(|d| d.image.as_ref()).map(|p| (p.width, p.height)),
+        image_rect: s.map.image.map(|r| (r.left, r.top, r.right, r.bottom)),
+        system_preview: match &s.sys {
+            Sys::Off => "off".into(),
+            Sys::Loading(_) => "loading".into(),
+            Sys::Active(_) => "active".into(),
+            Sys::Note(n) => format!("note: {n}"),
+        },
+        rows: s
+            .map
+            .rows
+            .iter()
+            .map(|r| (r.index, [r.rect.left, r.rect.top, r.rect.right, r.rect.bottom], [r.title.left, r.title.top, r.title.right, r.title.bottom]))
+            .collect(),
+        chips: s.chips().into_iter().map(|c| c.0).collect(),
+        count: s.count_text(),
+        cue: {
+            let mut buf = [0u16; 256];
+            // SAFETY: the buffer and its length go together.
+            unsafe {
+                SendMessageW(s.edit, EM_GETCUEBANNER, WPARAM(buf.as_mut_ptr() as usize), LPARAM(buf.len() as isize));
+            }
+            from_wide(&buf)
+        },
     })
+}
+
+/// Handler host windows of the system preview that are alive (self-test).
+pub fn system_preview_hosts() -> usize {
+    syspreview::live_hosts()
 }
 
 // ---------------------------------------------------------------- window procedures
@@ -1328,7 +1637,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 unsafe { SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1)) };
                 return LRESULT(0);
             }
-            let ours = [VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_RETURN, VK_ESCAPE, VK_TAB, VK_F5, VK_APPS].iter().any(|k| k.0 == vk)
+            let ours = [VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_RETURN, VK_ESCAPE, VK_TAB, VK_F3, VK_F5, VK_APPS].iter().any(|k| k.0 == vk)
                 || (vk == VK_F10.0 && mods & KEY_SHIFT != 0)
                 || (ctrl && vk == b'C' as u16 && (mods & KEY_SHIFT != 0 || !has_sel()))
                 || (ctrl && vk == b'P' as u16)
@@ -1393,6 +1702,9 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             with(|s| {
                 s.ensure_target();
                 s.layout_edit();
+                if let (Sys::Active(l), Some(rc)) = (&s.sys, s.system_rect()) {
+                    l.set_rect(rc);
+                }
             });
             return None;
         }
@@ -1510,9 +1822,11 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         WM_SW_STATUS => {
             with(|s| s.invalidate());
         }
+        WM_SW_UNLOAD => unload_pending(),
         WM_MOUSEMOVE => {
             let (x, y) = lparam_point(lparam);
-            with(|s| {
+            let left_down = wparam.0 & 0x0001 != 0; // MK_LBUTTON
+            act = with(|s| {
                 let h = s.map.row_at(x, y).map(|r| r.index);
                 if h != s.hover {
                     s.hover = h;
@@ -1523,7 +1837,22 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                         let _ = TrackMouseEvent(&mut tme);
                     }
                 }
-            });
+                if !left_down {
+                    s.drag_from = None;
+                    return None;
+                }
+                let (i, x0, y0) = s.drag_from?;
+                let (cx, cy) = drag_threshold();
+                if (x - x0).abs() <= cx && (y - y0).abs() <= cy {
+                    return None;
+                }
+                s.drag_from = None;
+                s.hits.get(i).map(|h| Act::Drag(h.path.clone()))
+            })
+            .flatten();
+        }
+        WM_LBUTTONUP => {
+            with(|s| s.drag_from = None);
         }
         WM_MOUSELEAVE => {
             with(|s| {
@@ -1543,7 +1872,11 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
-            act = with(|s| s.on_click(x, y)).flatten();
+            act = with(|s| {
+                s.drag_from = s.map.row_at(x, y).map(|r| (r.index, x, y));
+                s.on_click(x, y)
+            })
+            .flatten();
         }
         WM_LBUTTONDBLCLK => {
             let (x, y) = lparam_point(lparam);

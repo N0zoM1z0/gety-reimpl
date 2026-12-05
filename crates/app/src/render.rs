@@ -23,6 +23,8 @@
 //! All sizes are in device pixels: the render targets run at 96 DPI and
 //! every metric is multiplied by the window's DPI scale.
 
+use crate::i18n::{S, t};
+use crate::imaging::Pixels;
 use crate::model::{self, Hit, PreviewData};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -114,6 +116,10 @@ const PREVIEW_PAD: f32 = 20.0;
 /// Title, path, meta, buttons and divider above the preview text.
 const PREVIEW_HEADER: f32 = 140.0;
 const PREVIEW_NOTE: f32 = 24.0;
+/// Share of the pane's height an image preview may take.
+const IMAGE_FRAC: f32 = 0.62;
+/// Space between an image preview and the text below it.
+const IMAGE_GAP: f32 = 12.0;
 const ROW_PAD: f32 = 9.0;
 const TITLE_LINE: f32 = 22.0;
 const PATH_LINE: f32 = 19.0;
@@ -173,12 +179,28 @@ impl Geo {
         self.preview.map_or(400.0 * self.s, |p| (p.right - p.left) - 2.0 * PREVIEW_PAD * self.s)
     }
 
-    /// The scrolling text area of the preview.
-    pub fn preview_body(&self, note: bool) -> Option<D2D_RECT_F> {
+    /// The scrolling text area of the preview, below the note line (if
+    /// any) and an image of `image_h` pixels (0 without one).
+    pub fn preview_body(&self, note: bool, image_h: f32) -> Option<D2D_RECT_F> {
         let p = self.preview?;
         let s = self.s;
-        let top = p.top + PREVIEW_HEADER * s + if note { PREVIEW_NOTE * s } else { 0.0 };
-        Some(rect(p.left + PREVIEW_PAD * s, top, p.right - PREVIEW_PAD * s, p.bottom - 8.0 * s))
+        let top = p.top + PREVIEW_HEADER * s + if note { PREVIEW_NOTE * s } else { 0.0 } + image_h;
+        Some(rect(p.left + PREVIEW_PAD * s, top.min(p.bottom - 8.0 * s), p.right - PREVIEW_PAD * s, p.bottom - 8.0 * s))
+    }
+
+    /// The box an image preview is scaled into: the text width, and most
+    /// of the height below the header (the text follows below it).
+    pub fn preview_image_box(&self) -> (f32, f32) {
+        let s = self.s;
+        let h = self.preview.map_or(300.0 * s, |p| (p.bottom - p.top - (PREVIEW_HEADER + PREVIEW_NOTE + 8.0) * s) * IMAGE_FRAC);
+        (self.preview_text_width(), h.max(16.0 * s))
+    }
+
+    /// Where a system preview handler draws: the pane below its header.
+    pub fn preview_system_rect(&self) -> Option<D2D_RECT_F> {
+        let p = self.preview?;
+        let s = self.s;
+        Some(rect(p.left + s.max(1.0), p.top + (PREVIEW_HEADER - 7.0) * s, p.right, p.bottom))
     }
 
     pub fn row_h(&self, hit: &Hit) -> f32 {
@@ -357,6 +379,15 @@ pub struct PreviewDoc {
     pub highlights: usize,
     pub text_len: usize,
     pub excerpt: String,
+    /// A decoded image (image documents), at display size.
+    pub image: Option<Pixels>,
+}
+
+impl PreviewDoc {
+    /// Height the image takes above the text, gap included (0 without one).
+    pub fn image_h(&self, s: f32) -> f32 {
+        self.image.as_ref().map_or(0.0, |px| px.height as f32 + IMAGE_GAP * s)
+    }
 }
 
 // SAFETY: the layout is created on the preview worker from the shared
@@ -378,6 +409,7 @@ pub fn build_preview(dw: &IDWriteFactory, scale: f32, width: f32, data: &Preview
         highlights: data.highlights.len(),
         text_len: data.text.len(),
         excerpt: data.text.chars().take(200).collect(),
+        image: None,
     };
     if data.text.is_empty() {
         return Ok(doc);
@@ -445,6 +477,30 @@ pub trait IconSource {
     fn icon(&mut self, rt: &ID2D1RenderTarget, ext: &str, is_dir: bool) -> Option<ID2D1Bitmap>;
 }
 
+/// What the preview pane shows instead of (or above) the text when the
+/// system preview was asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SysView<'a> {
+    #[default]
+    Off,
+    Loading,
+    /// A handler draws into its own child window over the body.
+    Active,
+    /// Not available: the reason replaces the note line.
+    Note(&'a str),
+}
+
+/// A Direct2D bitmap of decoded preview pixels for `rt`.
+pub fn image_bitmap(rt: &ID2D1RenderTarget, px: &Pixels) -> Result<ID2D1Bitmap> {
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    // SAFETY: the pixel buffer holds `height` rows of `width * 4` bytes and outlives the call (D2D copies it).
+    unsafe { rt.CreateBitmap(D2D_SIZE_U { width: px.width, height: px.height }, Some(px.data.as_ptr() as *const _), px.width * 4, &props) }
+}
+
 /// Everything one paint needs.
 pub struct Frame<'a> {
     pub palette: Palette,
@@ -465,6 +521,9 @@ pub struct Frame<'a> {
     pub status: &'a str,
     pub hints: &'a str,
     pub preview: Option<(&'a PreviewState, f32)>,
+    /// The bitmap of the preview's image, made for the target being drawn.
+    pub image: Option<&'a ID2D1Bitmap>,
+    pub sys: SysView<'a>,
     pub now: i64,
     pub offset_secs: i32,
     /// Draw our own 1-px frame (Windows 10; Windows 11 frames rounded windows).
@@ -480,6 +539,10 @@ pub struct HitMap {
     pub btn_settings: D2D_RECT_F,
     pub open: Option<D2D_RECT_F>,
     pub reveal: Option<D2D_RECT_F>,
+    /// The "System preview" / "Text preview" button.
+    pub system: Option<D2D_RECT_F>,
+    /// Where the preview's image was drawn.
+    pub image: Option<D2D_RECT_F>,
     pub body: Option<D2D_RECT_F>,
     pub list: D2D_RECT_F,
     pub preview: Option<D2D_RECT_F>,
@@ -657,8 +720,8 @@ pub fn draw(rt: &ID2D1RenderTarget, fonts: &Fonts, f: &Frame<'_>, icons: &mut dy
     p.text(GLYPH_SEARCH, &fonts.glyph, rect(16.0 * s, 0.0, 44.0 * s, g.input.bottom), &ink.sub);
     if let Some(q) = f.query {
         let (x, _, w, _) = g.edit(g.input_font_px());
-        let (t, b) = if q.is_empty() { ("Search documents by name, content or meaning…", &ink.faint) } else { (q, &ink.text) };
-        p.text(t, &fonts.input, rect(x as f32 + 1.0, 0.0, (x + w) as f32, g.input.bottom), b);
+        let (text, b) = if q.is_empty() { (t(S::QueryCue), &ink.faint) } else { (q, &ink.text) };
+        p.text(text, &fonts.input, rect(x as f32 + 1.0, 0.0, (x + w) as f32, g.input.bottom), b);
     }
     let open = f.preview.is_some();
     p.round(g.btn_preview, 6.0 * s, if open { &ink.chip_active } else { &ink.chip_bg });
@@ -807,11 +870,11 @@ fn draw_preview(p: &Painter<'_>, f: &Frame<'_>, pr: D2D_RECT_F, state: &PreviewS
     };
     let doc = match state {
         PreviewState::Empty => {
-            centered("Select a result to preview it");
+            centered(t(S::SelectToPreview));
             return Ok(());
         }
         PreviewState::Loading => {
-            centered("Loading preview…");
+            centered(t(S::LoadingPreview));
             return Ok(());
         }
         PreviewState::Error(e) => {
@@ -827,16 +890,42 @@ fn draw_preview(p: &Painter<'_>, f: &Frame<'_>, pr: D2D_RECT_F, state: &PreviewS
     y += 20.0 * s;
     p.text(&doc.meta, &fonts.meta, rect(px, y, pw, y + 19.0 * s), &ink.faint);
     y += 26.0 * s;
-    let open = p.button("Open", px, y, 28.0 * s);
-    let reveal = p.button("Show in folder", open.right + 8.0 * s, y, 28.0 * s);
+    let open = p.button(t(S::Open), px, y, 28.0 * s);
+    let reveal = p.button(t(S::ShowInFolder), open.right + 8.0 * s, y, 28.0 * s);
+    let sys_on = matches!(f.sys, SysView::Active | SysView::Loading);
+    let system = p.button(if sys_on { t(S::BtnTextPreview) } else { t(S::BtnSystemPreview) }, reveal.right + 8.0 * s, y, 28.0 * s);
     map.open = Some(open);
     map.reveal = Some(reveal);
+    map.system = Some(system);
     p.hline(px, pw, pr.top + (PREVIEW_HEADER - 8.0) * s);
-    if let Some(note) = &doc.note {
+    match f.sys {
+        // The handler's window covers the body.
+        SysView::Active => return Ok(()),
+        SysView::Loading => {
+            let cy = pr.top + PREVIEW_HEADER * s + (pr.bottom - pr.top - PREVIEW_HEADER * s) * 0.4;
+            p.text(t(S::SysPreviewLoading), &fonts.empty_sub, rect(px, cy - 12.0 * s, pw, cy + 12.0 * s), &ink.sub);
+            return Ok(());
+        }
+        _ => {}
+    }
+    let note = match f.sys {
+        SysView::Note(n) => Some(n),
+        _ => doc.note.as_deref(),
+    };
+    if let Some(note) = note {
         let ny = pr.top + PREVIEW_HEADER * s;
         p.text(note, &fonts.footer, rect(px, ny, pw, ny + 20.0 * s), &ink.faint);
     }
-    let Some(body) = g.preview_body(doc.note.is_some()) else { return Ok(()) };
+    if let (Some(px_img), Some(bmp)) = (&doc.image, f.image) {
+        let top = (pr.top + PREVIEW_HEADER * s + if note.is_some() { PREVIEW_NOTE * s } else { 0.0 }).round();
+        let (iw, ih) = (px_img.width as f32, px_img.height as f32);
+        let left = (px + ((pw - px) - iw) / 2.0).max(px).round();
+        let r = rect(left, top, left + iw, top + ih);
+        // SAFETY: drawing between BeginDraw/EndDraw; the bitmap is at display size.
+        unsafe { p.rt.DrawBitmap(bmp, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+        map.image = Some(r);
+    }
+    let Some(body) = g.preview_body(note.is_some(), doc.image_h(s)) else { return Ok(()) };
     map.body = Some(body);
     let Some(layout) = &doc.layout else { return Ok(()) };
     let bh = body.bottom - body.top;
@@ -869,7 +958,7 @@ fn draw_preview(p: &Painter<'_>, f: &Frame<'_>, pr: D2D_RECT_F, state: &PreviewS
 
 /// Where to scroll a fresh preview: its focus line a quarter down the body.
 pub fn initial_scroll(geo: &Geo, doc: &PreviewDoc) -> f32 {
-    let Some(body) = geo.preview_body(doc.note.is_some()) else { return 0.0 };
+    let Some(body) = geo.preview_body(doc.note.is_some(), doc.image_h(geo.s)) else { return 0.0 };
     let bh = body.bottom - body.top;
     let max = (doc.height - bh).max(0.0);
     let line = 20.0 * geo.s; // the body's uniform line spacing

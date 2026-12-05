@@ -3,7 +3,8 @@
 //! ```text
 //! Sources            [list: name | folder | documents]   [Add folder…] [Remove] [Rebuild]
 //! Indexing           [x] OCR   [x] semantic search   [ ] pause indexing
-//! Search window      hotkey [Alt+Space] [Apply]    title click [Show preview ▾]
+//! General            hotkey [Alt+Space] [Apply]    title click [Show preview ▾]
+//!                    language [Automatic ▾]    data sharing [Always allow ▾]
 //! API and MCP keys   [list: kind | name | key | created]  [Remove]
 //!                    name [....] [Create MCP key] [Create API key]
 //!                    new key (shown once) [..............] [Copy]
@@ -13,8 +14,10 @@
 //!
 //! Every read and change goes through the engine on the engine-ops worker
 //! ([`app::engine_op`]); the window only fills controls with the results.
+//! Its texts are in the UI language; changing the language reopens it.
 
 use crate::app;
+use crate::i18n::{S, t, tf};
 use crate::integrations::{self, Client, Dirs, Server, Status};
 use crate::util::{WStr, from_wide, hwnd_of, post};
 use gy_host::keys::Group;
@@ -26,7 +29,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -45,6 +47,8 @@ pub const ID_HOTKEY: usize = 220;
 pub const ID_HOTKEY_APPLY: usize = 221;
 pub const ID_HOTKEY_STATUS: usize = 222;
 pub const ID_CLICK: usize = 225;
+pub const ID_LANGUAGE: usize = 226;
+pub const ID_SHARING: usize = 227;
 pub const ID_KEYS: usize = 230;
 pub const ID_KEY_REMOVE: usize = 231;
 pub const ID_KEY_NAME: usize = 232;
@@ -59,7 +63,11 @@ pub const ID_DATA: usize = 260;
 pub const ID_MESSAGE: usize = 261;
 pub const ID_CLOSE: usize = 262;
 
-const CLICK_ACTIONS: [(&str, &str); 2] = [("show_preview", "Show the preview"), ("open_file", "Open the file")];
+const CLICK_ACTIONS: [(&str, S); 2] = [("show_preview", S::ClickPreview), ("open_file", S::ClickOpen)];
+/// `general.language` values and their labels.
+pub const LANGUAGES: [(&str, S); 3] = [("auto", S::LangAuto), ("en", S::LangEnglish), ("zh-CN", S::LangChinese)];
+/// `general.data_sharing_control` values and their labels.
+pub const SHARING: [(&str, S); 2] = [("always_allow", S::ShareAlways), ("ask_every_time", S::ShareAskEveryTime)];
 
 /// What the window shows, read on the engine-ops worker.
 #[derive(Clone, Debug, Default)]
@@ -71,6 +79,8 @@ pub struct Data {
     pub paused: bool,
     pub hotkey: String,
     pub click: String,
+    pub language: String,
+    pub sharing: String,
     /// `(group, name, hint, created)`.
     pub keys: Vec<(String, String, String, String)>,
     pub endpoint: String,
@@ -181,16 +191,20 @@ impl State {
             set_text(self.ctl(ID_HOTKEY), &d.hotkey);
         }
         let hk = app::shared().hotkey_error.lock().unwrap().clone();
-        let hk_text = if app::shared().selftest { "not registered (self-test)".to_string() } else { hk.unwrap_or_else(|| "active".into()) };
+        let hk_text = if app::shared().selftest { t(S::HotkeySelftest).to_string() } else { hk.unwrap_or_else(|| t(S::HotkeyActive).into()) };
         set_text(self.ctl(ID_HOTKEY_STATUS), &hk_text);
         let ci = CLICK_ACTIONS.iter().position(|(k, _)| *k == d.click).unwrap_or(0);
-        // SAFETY: plain combo-box update.
+        let li = LANGUAGES.iter().position(|(k, _)| k.eq_ignore_ascii_case(&d.language)).unwrap_or(0);
+        let si = SHARING.iter().position(|(k, _)| *k == d.sharing).unwrap_or(0);
+        // SAFETY: plain combo-box updates.
         unsafe {
             SendMessageW(self.ctl(ID_CLICK), CB_SETCURSEL, WPARAM(ci), LPARAM(0));
+            SendMessageW(self.ctl(ID_LANGUAGE), CB_SETCURSEL, WPARAM(li), LPARAM(0));
+            SendMessageW(self.ctl(ID_SHARING), CB_SETCURSEL, WPARAM(si), LPARAM(0));
         }
         let rows: Vec<Vec<String>> = d.keys.iter().map(|(g, n, h, c)| vec![g.to_uppercase(), n.clone(), format!("{h}…"), c.clone()]).collect();
         fill_list(self.ctl(ID_KEYS), &rows);
-        set_text(self.ctl(ID_ENDPOINT), &format!("Endpoint: {}   MCP: {}", d.endpoint, integrations::mcp_url(&d.endpoint)));
+        set_text(self.ctl(ID_ENDPOINT), &tf(S::Endpoint, &[&d.endpoint, &integrations::mcp_url(&d.endpoint)]));
         for (i, st) in d.clients.iter().enumerate() {
             set_text(self.ctl(ID_CLIENT + 3 * i), &st.describe());
             // SAFETY: plain control state updates.
@@ -234,6 +248,8 @@ fn load(e: &std::sync::Arc<gy_host::Engine>) -> Data {
         paused: e.paused.load(Ordering::SeqCst),
         hotkey: e.settings.str("general.hotkey"),
         click: e.settings.str("general.search_result_title_click_action"),
+        language: e.settings.str("general.language"),
+        sharing: e.settings.str("general.data_sharing_control"),
         keys,
         endpoint: e.api_endpoint(),
         clients: Client::ALL.iter().map(|c| c.config_path(&dirs).map_or(Status::AppMissing, |p| integrations::status(*c, &p))).collect(),
@@ -263,19 +279,19 @@ fn after(msg: String) {
 
 fn connect(i: usize) {
     let client = Client::ALL[i];
-    with(|s| s.message(&format!("Connecting {}…", client.label())));
+    with(|s| s.message(&tf(S::MsgConnecting, &[&client.label()])));
     app::engine_op(
         move |e| -> Result<String, String> {
-            let path = client.config_path(&Dirs::from_env()).ok_or("the configuration folder is unknown")?;
+            let path = client.config_path(&Dirs::from_env()).ok_or(t(S::MsgConfigUnknown))?;
             match integrations::status(client, &path) {
-                Status::AppMissing => return Err(format!("{} is not installed", client.label())),
-                Status::Foreign => return Err(format!("{} already has a \"gety\" server that gety-reimpl did not write", client.label())),
-                Status::Unreadable(err) => return Err(format!("cannot read {}: {err}", path.display())),
+                Status::AppMissing => return Err(tf(S::MsgAppMissing, &[&client.label()])),
+                Status::Foreign => return Err(tf(S::MsgForeignEntry, &[&client.label()])),
+                Status::Unreadable(err) => return Err(tf(S::MsgCannotRead, &[&path.display(), &err])),
                 _ => {}
             }
             let exe = gy_exe();
             if client == Client::ClaudeDesktop && !exe.exists() {
-                return Err(format!("{} is missing (Claude Desktop starts it as the MCP bridge)", exe.display()));
+                return Err(tf(S::MsgGyMissing, &[&exe.display()]));
             }
             let _ = e.keys.remove(Group::Mcp, client.id());
             let key = e.keys.add(Group::Mcp, client.id(), gy_host::now_rfc3339()).map_err(|e| e.to_string())?;
@@ -289,9 +305,9 @@ fn connect(i: usize) {
                 let _ = e.keys.remove(Group::Mcp, client.id());
                 return Err(err);
             }
-            Ok(format!("{} connected (key \"{}\"). Restart it to load the gety server.", client.label(), client.id()))
+            Ok(tf(S::MsgConnected, &[&client.label(), &client.id()]))
         },
-        |r| after(r.unwrap_or_else(|e| format!("Not connected: {e}"))),
+        |r| after(r.unwrap_or_else(|e| tf(S::MsgNotConnected, &[&e]))),
     );
 }
 
@@ -299,17 +315,24 @@ fn disconnect(i: usize) {
     let client = Client::ALL[i];
     app::engine_op(
         move |e| -> Result<String, String> {
-            let path = client.config_path(&Dirs::from_env()).ok_or("the configuration folder is unknown")?;
+            let path = client.config_path(&Dirs::from_env()).ok_or(t(S::MsgConfigUnknown))?;
             let removed = integrations::disconnect(client, &path)?;
             let _ = e.keys.remove(Group::Mcp, client.id());
-            Ok(if removed { format!("Removed the gety server from {}.", client.label()) } else { format!("{} had no gety server.", client.label()) })
+            Ok(if removed { tf(S::MsgServerRemoved, &[&client.label()]) } else { tf(S::MsgNoServer, &[&client.label()]) })
         },
-        |r| after(r.unwrap_or_else(|e| format!("Not removed: {e}"))),
+        |r| after(r.unwrap_or_else(|e| tf(S::MsgNotRemoved, &[&e]))),
     );
 }
 
 fn result_message(v: &Value, ok: &str) -> String {
-    app::error_of(v).map_or_else(|| ok.to_string(), |e| format!("Failed: {e}"))
+    app::error_of(v).map_or_else(|| ok.to_string(), |e| tf(S::MsgFailed, &[&e]))
+}
+
+/// The value picked in a combo box of `(value, label)` choices.
+fn combo_choice<'a>(combo: HWND, choices: &[(&'a str, S)]) -> Option<(&'a str, S)> {
+    // SAFETY: plain combo-box query.
+    let i = unsafe { SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+    choices.get(usize::try_from(i).ok()?).copied()
 }
 
 fn on_command(hwnd: HWND, id: usize, code: u32) {
@@ -321,75 +344,95 @@ fn on_command(hwnd: HWND, id: usize, code: u32) {
     let selected_source = || selected_row(ctl(ID_SOURCES)).and_then(|i| data.sources.get(i).cloned());
     match id {
         ID_ADD => {
-            if let Some(path) = crate::actions::pick_folder(hwnd, "Add a folder to search") {
-                with(|s| s.message("Adding the folder…"));
-                app::add_folder(hwnd, path, |r| after(r.map_or_else(|e| format!("Not added: {e}"), |id| format!("Added source {id}; indexing in the background."))));
+            if let Some(path) = crate::actions::pick_folder(hwnd, t(S::PickFolderTitle)) {
+                with(|s| s.message(t(S::MsgAdding)));
+                app::add_folder(hwnd, path, |r| after(r.map_or_else(|e| tf(S::MsgNotAdded, &[&e]), |id| tf(S::MsgAdded, &[&id]))));
             }
         }
         ID_REMOVE => {
             let Some((sid, name, ..)) = selected_source() else {
-                with(|s| s.message("Select a source first."));
+                with(|s| s.message(t(S::MsgSelectSource)));
                 return;
             };
             if !app::shared().selftest {
-                let t = WStr::new(&format!("Remove \"{name}\" from the index? The files stay on disk."));
+                let q = WStr::new(&tf(S::MsgConfirmRemove, &[&name]));
                 // SAFETY: modal confirmation owned by this window.
-                if unsafe { MessageBoxW(hwnd, t.pcwstr(), w!("gety-reimpl"), MB_OKCANCEL | MB_ICONQUESTION) } != IDOK {
+                if unsafe { MessageBoxW(hwnd, q.pcwstr(), w!("gety-reimpl"), MB_OKCANCEL | MB_ICONQUESTION) } != IDOK {
                     return;
                 }
             }
-            app::dispatch("connector.remove", json!({"id": sid}), move |v| after(result_message(&v, &format!("Removed {name}."))));
+            app::dispatch("connector.remove", json!({"id": sid}), move |v| after(result_message(&v, &tf(S::MsgRemoved, &[&name]))));
         }
         ID_REBUILD => {
             let Some((sid, name, ..)) = selected_source() else {
-                with(|s| s.message("Select a source first."));
+                with(|s| s.message(t(S::MsgSelectSource)));
                 return;
             };
-            with(|s| s.message(&format!("Rebuilding {name}…")));
-            app::dispatch("connector.rebuild", json!({"id": sid}), move |v| after(result_message(&v, &format!("Rebuilt {name}."))));
+            with(|s| s.message(&tf(S::MsgRebuilding, &[&name])));
+            app::dispatch("connector.rebuild", json!({"id": sid}), move |v| after(result_message(&v, &tf(S::MsgRebuilt, &[&name]))));
         }
         ID_OCR | ID_SEMANTIC if code == BN_CLICKED => {
             let key = if id == ID_OCR { "general.ocr.enabled" } else { "general.semantic.enabled" };
             let on = checked(ctl(id));
-            app::dispatch("config.set", json!({"key": key, "value": on.to_string()}), move |v| after(result_message(&v, &format!("{key} = {on}"))));
+            app::dispatch("config.set", json!({"key": key, "value": on.to_string()}), move |v| after(result_message(&v, &tf(S::MsgSaved, &[&key, &on]))));
         }
         ID_PAUSE if code == BN_CLICKED => {
             let on = checked(ctl(id));
             app::dispatch(if on { "index.pause" } else { "index.resume" }, json!({}), move |v| {
-                after(result_message(&v, if on { "Indexing paused." } else { "Indexing resumed." }))
+                after(result_message(&v, if on { t(S::MsgPaused) } else { t(S::MsgResumed) }))
             });
         }
         ID_HOTKEY_APPLY => {
             let text = text_of(ctl(ID_HOTKEY)).trim().to_string();
             if crate::model::parse_hotkey(&text).is_none() {
-                set_text(ctl(ID_HOTKEY_STATUS), "not a hotkey (try Alt+Space)");
+                set_text(ctl(ID_HOTKEY_STATUS), t(S::HotkeyNotAKey));
                 return;
             }
             app::dispatch("config.set", json!({"key": "general.hotkey", "value": text}), move |v| {
                 if let Some(e) = app::error_of(&v) {
-                    after(format!("Failed: {e}"));
+                    after(tf(S::MsgFailed, &[&e]));
                     return;
                 }
                 let status = if app::shared().selftest {
-                    "saved (not registered in self-test)".to_string()
+                    t(S::HotkeySavedSelftest).to_string()
                 } else {
                     match app::register_hotkey(&text) {
-                        Ok(()) => "active".into(),
+                        Ok(()) => t(S::HotkeyActive).into(),
                         Err(e) => e,
                     }
                 };
                 with(|s| set_text(s.ctl(ID_HOTKEY_STATUS), &status));
-                after(format!("Hotkey set to {text}."));
+                after(tf(S::MsgHotkeySet, &[&text]));
             });
         }
         ID_CLICK if code == CBN_SELCHANGE => {
-            // SAFETY: plain combo-box query.
-            let i = unsafe { SendMessageW(ctl(ID_CLICK), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-            let Some((value, label)) = CLICK_ACTIONS.get(i.max(0) as usize).copied() else { return };
+            let Some((value, label)) = combo_choice(ctl(ID_CLICK), &CLICK_ACTIONS) else { return };
             app::engine_op(
                 move |e| e.settings.set_value("general.search_result_title_click_action", json!(value)),
-                move |r| after(r.map_or_else(|e| format!("Failed: {e}"), |_| format!("Clicking a result title: {label}."))),
+                move |r| after(r.map_or_else(|e| tf(S::MsgFailed, &[&e]), |_| tf(S::MsgClickSet, &[&t(label)]))),
             );
+        }
+        ID_LANGUAGE if code == CBN_SELCHANGE => {
+            let Some((value, label)) = combo_choice(ctl(ID_LANGUAGE), &LANGUAGES) else { return };
+            if value.eq_ignore_ascii_case(&data.language) {
+                return;
+            }
+            app::dispatch("config.set", json!({"key": "general.language", "value": value}), move |v| {
+                if let Some(e) = app::error_of(&v) {
+                    after(tf(S::MsgFailed, &[&e]));
+                    return;
+                }
+                // Reopens this window in the new language (queued); the
+                // message goes to the new window.
+                app::apply_language(value);
+                app::on_ui(move || after(tf(S::MsgLanguageSet, &[&t(label)])));
+            });
+        }
+        ID_SHARING if code == CBN_SELCHANGE => {
+            let Some((value, label)) = combo_choice(ctl(ID_SHARING), &SHARING) else { return };
+            app::dispatch("config.set", json!({"key": "general.data_sharing_control", "value": value}), move |v| {
+                after(result_message(&v, &tf(S::MsgSharingSet, &[&t(label)])))
+            });
         }
         ID_KEY_MCP | ID_KEY_API => {
             let name = text_of(ctl(ID_KEY_NAME)).trim().to_string();
@@ -399,22 +442,22 @@ fn on_command(hwnd: HWND, id: usize, code: u32) {
                 if let Some(secret) = v["result"]["key"].as_str() {
                     with(|s| set_text(s.ctl(ID_SECRET), secret));
                 }
-                after(result_message(&v, "Key created. Copy it now: it is shown only once."));
+                after(result_message(&v, t(S::MsgKeyCreated)));
             });
         }
         ID_KEY_REMOVE => {
             let Some((group, name, ..)) = selected_row(ctl(ID_KEYS)).and_then(|i| data.keys.get(i).cloned()) else {
-                with(|s| s.message("Select a key first."));
+                with(|s| s.message(t(S::MsgSelectKey)));
                 return;
             };
             let method = if group == "mcp" { "mcp.remove" } else { "api.remove" };
-            app::dispatch(method, json!({"name": name}), move |v| after(result_message(&v, &format!("Removed the {group} key \"{name}\"."))));
+            app::dispatch(method, json!({"name": name}), move |v| after(result_message(&v, &tf(S::MsgKeyRemoved, &[&group.to_uppercase(), &name]))));
         }
         ID_SECRET_COPY => {
             let secret = text_of(ctl(ID_SECRET));
             if !secret.is_empty() {
                 crate::actions::copy_text(hwnd, &secret);
-                with(|s| s.message("Key copied to the clipboard."));
+                with(|s| s.message(t(S::MsgKeyCopied)));
             }
         }
         ID_DATA => app::open_data_folder(),
@@ -449,6 +492,10 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
             }
         }
+        WM_PRINTCLIENT => {
+            crate::util::print_background(hwnd, HDC(wparam.0 as *mut _));
+            LRESULT(0)
+        }
         WM_CLOSE => {
             close();
             LRESULT(0)
@@ -473,28 +520,6 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
     }
 }
 
-fn make_font(dpi: u32, points: i32, weight: i32) -> HFONT {
-    // SAFETY: plain GDI font creation.
-    unsafe {
-        CreateFontW(
-            -(points * dpi as i32 / 72),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (FF_SWISS.0 | VARIABLE_PITCH.0) as u32,
-            w!("Segoe UI"),
-        )
-    }
-}
-
 /// Open the window (or bring it forward).
 pub fn show() {
     let existing = hwnd_of(HWND_ST.load(Ordering::SeqCst));
@@ -507,10 +532,18 @@ pub fn show() {
         }
     }
     if let Err(e) = create() {
-        app::report_error(HWND::default(), &format!("Cannot open the settings: {e}"));
+        app::report_error(HWND::default(), &tf(S::CannotOpenSettings, &[&e]));
         return;
     }
     refresh();
+}
+
+/// Close and open the window again (in a new language); no-op when closed.
+pub fn reopen() {
+    if hwnd().is_some() {
+        close();
+        show();
+    }
 }
 
 fn create() -> windows::core::Result<()> {
@@ -529,22 +562,17 @@ fn create() -> windows::core::Result<()> {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        let (mut dpi, mut dy) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
-        let scale = dpi.max(96) as f32 / 96.0;
+        let (dpi, work) = crate::util::cursor_monitor();
+        let scale = dpi as f32 / 96.0;
         let s = |v: i32| (v as f32 * scale) as i32;
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut mi);
         let (w, h) = (s(660), s(760));
-        let x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left - w) / 2).max(0);
-        let y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top - h) / 2).max(0);
+        let x = work.left + ((work.right - work.left - w) / 2).max(0);
+        let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
+        let title = WStr::new(t(S::SettingsTitle));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("gety-reimpl settings"),
+            title.pcwstr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             x,
             y,
@@ -556,8 +584,8 @@ fn create() -> windows::core::Result<()> {
             None,
         )?;
         HWND_ST.store(hwnd.0 as isize, Ordering::SeqCst);
-        let font = make_font(dpi, 9, FW_NORMAL.0 as i32);
-        let bold = make_font(dpi, 10, FW_SEMIBOLD.0 as i32);
+        let font = crate::util::ui_font(dpi, 9, FW_NORMAL.0 as i32);
+        let bold = crate::util::ui_font(dpi, 10, FW_SEMIBOLD.0 as i32);
         let mut controls = HashMap::new();
         let button = w!("BUTTON");
         let stat = w!("STATIC");
@@ -578,58 +606,72 @@ fn create() -> windows::core::Result<()> {
         let check = (WS_TABSTOP.0) | BS_AUTOCHECKBOX as u32;
         let lv_style = WS_TABSTOP.0 | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER;
 
-        add(stat, "Sources", 0, 16, 12, 300, 20, 0, true);
-        let sources = add(WC_LISTVIEWW, "", lv_style, 16, 36, 480, 112, ID_SOURCES, false);
-        add_columns(sources, &[("Name", 120), ("Folder", 270), ("Documents", 80)], scale);
-        add(button, "Add folder…", push, 508, 36, 128, 28, ID_ADD, false);
-        add(button, "Remove", push, 508, 70, 128, 28, ID_REMOVE, false);
-        add(button, "Rebuild", push, 508, 104, 128, 28, ID_REBUILD, false);
+        let combo_style = WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
+        let fill_combo = |combo: HWND, choices: &[(&str, S)]| {
+            for (_, label) in choices {
+                let l = WStr::new(t(*label));
+                SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(l.pcwstr().0 as isize));
+            }
+        };
 
-        add(stat, "Indexing", 0, 16, 160, 300, 20, 0, true);
-        add(button, "Recognise text in images and scanned pages (OCR)", check, 16, 184, 480, 22, ID_OCR, false);
-        add(button, "Semantic search (find documents by meaning)", check, 16, 208, 480, 22, ID_SEMANTIC, false);
-        add(button, "Pause indexing", check, 16, 232, 480, 22, ID_PAUSE, false);
+        // Compact enough for a 768-pixel-high work area at 100 % (and its
+        // equivalent at higher scales): 724 px of client area.
+        add(stat, t(S::SecSources), 0, 16, 12, 300, 20, 0, true);
+        let sources = add(WC_LISTVIEWW, "", lv_style, 16, 36, 480, 90, ID_SOURCES, false);
+        add_columns(sources, &[(t(S::ColName), 120), (t(S::ColFolder), 270), (t(S::ColDocuments), 80)], scale);
+        add(button, t(S::BtnAddFolder), push, 508, 36, 128, 26, ID_ADD, false);
+        add(button, t(S::BtnRemove), push, 508, 66, 128, 26, ID_REMOVE, false);
+        add(button, t(S::BtnRebuild), push, 508, 96, 128, 26, ID_REBUILD, false);
 
-        add(stat, "Search window", 0, 16, 266, 300, 20, 0, true);
-        add(stat, "Hotkey:", 0, 16, 293, 150, 20, 0, false);
-        add(edit, "", WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, 170, 290, 170, 24, ID_HOTKEY, false);
-        add(button, "Apply", push, 348, 289, 80, 26, ID_HOTKEY_APPLY, false);
-        add(stat, "", 0, 436, 293, 200, 20, ID_HOTKEY_STATUS, false);
-        add(stat, "Clicking a result title:", 0, 16, 325, 150, 20, 0, false);
-        let combo = add(w!("COMBOBOX"), "", WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32, 170, 321, 258, 200, ID_CLICK, false);
-        for (_, label) in CLICK_ACTIONS {
-            let t = WStr::new(label);
-            SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(t.pcwstr().0 as isize));
-        }
+        add(stat, t(S::SecIndexing), 0, 16, 136, 300, 20, 0, true);
+        add(button, t(S::ChkOcr), check, 16, 158, 480, 22, ID_OCR, false);
+        add(button, t(S::ChkSemantic), check, 16, 180, 480, 22, ID_SEMANTIC, false);
+        add(button, t(S::ChkPause), check, 16, 202, 480, 22, ID_PAUSE, false);
 
-        add(stat, "API and MCP keys", 0, 16, 360, 300, 20, 0, true);
-        add(stat, "", 0, 16, 382, 620, 18, ID_ENDPOINT, false);
-        let keys = add(WC_LISTVIEWW, "", lv_style, 16, 402, 480, 96, ID_KEYS, false);
-        add_columns(keys, &[("Kind", 50), ("Name", 140), ("Key", 110), ("Created", 170)], scale);
-        add(button, "Remove key", push, 508, 402, 128, 28, ID_KEY_REMOVE, false);
-        add(stat, "Name:", 0, 16, 511, 50, 20, 0, false);
-        add(edit, "", WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, 70, 508, 166, 24, ID_KEY_NAME, false);
-        add(button, "Create MCP key", push, 244, 507, 124, 26, ID_KEY_MCP, false);
-        add(button, "Create API key", push, 372, 507, 124, 26, ID_KEY_API, false);
-        add(stat, "A new key is shown here once:", 0, 16, 540, 300, 18, 0, false);
-        add(edit, "", WS_TABSTOP.0 | (ES_AUTOHSCROLL | ES_READONLY) as u32, 16, 560, 480, 24, ID_SECRET, false);
-        add(button, "Copy", push, 508, 559, 128, 26, ID_SECRET_COPY, false);
+        // Search window and app-wide choices: one label column.
+        add(stat, t(S::SecGeneral), 0, 16, 232, 300, 20, 0, true);
+        add(stat, t(S::LblHotkey), 0, 16, 259, 160, 20, 0, false);
+        add(edit, "", WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, 180, 256, 170, 24, ID_HOTKEY, false);
+        add(button, t(S::BtnApply), push, 358, 255, 80, 26, ID_HOTKEY_APPLY, false);
+        add(stat, "", 0, 446, 259, 190, 20, ID_HOTKEY_STATUS, false);
+        add(stat, t(S::LblClick), 0, 16, 291, 160, 20, 0, false);
+        let combo = add(w!("COMBOBOX"), "", combo_style, 180, 287, 258, 200, ID_CLICK, false);
+        fill_combo(combo, &CLICK_ACTIONS);
+        add(stat, t(S::LblLanguage), 0, 16, 322, 160, 20, 0, false);
+        let combo = add(w!("COMBOBOX"), "", combo_style, 180, 318, 258, 200, ID_LANGUAGE, false);
+        fill_combo(combo, &LANGUAGES);
+        add(stat, t(S::LblSharing), 0, 16, 353, 160, 20, 0, false);
+        let combo = add(w!("COMBOBOX"), "", combo_style, 180, 349, 258, 200, ID_SHARING, false);
+        fill_combo(combo, &SHARING);
 
-        add(stat, "Connect AI apps", 0, 16, 596, 300, 20, 0, true);
+        add(stat, t(S::SecKeys), 0, 16, 384, 300, 20, 0, true);
+        add(stat, "", 0, 16, 406, 620, 18, ID_ENDPOINT, false);
+        let keys = add(WC_LISTVIEWW, "", lv_style, 16, 426, 480, 64, ID_KEYS, false);
+        add_columns(keys, &[(t(S::ColKind), 50), (t(S::ColName), 140), (t(S::ColKey), 110), (t(S::ColCreated), 170)], scale);
+        add(button, t(S::BtnRemoveKey), push, 508, 426, 128, 26, ID_KEY_REMOVE, false);
+        add(stat, t(S::LblKeyName), 0, 16, 503, 50, 20, 0, false);
+        add(edit, "", WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, 70, 500, 166, 24, ID_KEY_NAME, false);
+        add(button, t(S::BtnCreateMcp), push, 244, 499, 124, 26, ID_KEY_MCP, false);
+        add(button, t(S::BtnCreateApi), push, 372, 499, 124, 26, ID_KEY_API, false);
+        add(stat, t(S::LblNewKey), 0, 16, 535, 160, 20, 0, false);
+        add(edit, "", WS_TABSTOP.0 | (ES_AUTOHSCROLL | ES_READONLY) as u32, 180, 532, 316, 24, ID_SECRET, false);
+        add(button, t(S::BtnCopy), push, 508, 531, 128, 26, ID_SECRET_COPY, false);
+
+        add(stat, t(S::SecConnect), 0, 16, 568, 300, 20, 0, true);
         for (i, c) in Client::ALL.iter().enumerate() {
-            let y = 620 + i as i32 * 30;
+            let y = 592 + i as i32 * 28;
             add(stat, c.label(), 0, 16, y + 4, 120, 20, 0, false);
             add(stat, "…", 0, 140, y + 4, 356, 20, ID_CLIENT + 3 * i, false);
-            add(button, "Connect", push, 508, y, 62, 26, ID_CLIENT + 3 * i + 1, false);
-            add(button, "Remove", push, 574, y, 62, 26, ID_CLIENT + 3 * i + 2, false);
+            add(button, t(S::BtnConnect), push, 508, y, 62, 26, ID_CLIENT + 3 * i + 1, false);
+            add(button, t(S::BtnRemove), push, 574, y, 62, 26, ID_CLIENT + 3 * i + 2, false);
         }
 
-        add(button, "Open data folder", push, 16, 716 - 4, 140, 28, ID_DATA, false);
-        add(stat, "", 0, 164, 718 - 4, 380, 36, ID_MESSAGE, false);
-        add(button, "Close", push, 556, 716 - 4, 80, 28, ID_CLOSE, false);
+        add(button, t(S::BtnDataFolder), push, 16, 686, 140, 28, ID_DATA, false);
+        add(stat, "", 0, 164, 688, 380, 34, ID_MESSAGE, false);
+        add(button, t(S::BtnClose), push, 556, 686, 80, 28, ID_CLOSE, false);
 
         // The client area must hold the last row: grow the window if needed.
-        let mut rc = RECT { left: 0, top: 0, right: s(652), bottom: s(752) };
+        let mut rc = RECT { left: 0, top: 0, right: s(652), bottom: s(724) };
         let _ = AdjustWindowRectEx(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, false, WINDOW_EX_STYLE(0));
         let _ = SetWindowPos(hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 

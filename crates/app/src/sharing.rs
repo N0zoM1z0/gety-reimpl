@@ -4,6 +4,7 @@
 //! time, on top of other windows; an unanswered prompt cancels the request
 //! after two minutes. Never installed in self-tests.
 
+use crate::i18n::{S, sharing_what, t, tf};
 use crate::util::WStr;
 use gy_host::plug::{Consent, SharingGate};
 use std::sync::Mutex;
@@ -11,7 +12,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
-use windows::core::w;
 
 /// How long a request waits for an answer.
 const WAIT: Duration = Duration::from_secs(120);
@@ -25,12 +25,13 @@ pub struct Prompt {
 impl SharingGate for Prompt {
     fn ask(&self, client: &str, what: &str) -> Consent {
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        let text = format!("The client \u{201c}{client}\u{201d} asks for {what}.\n\nShare it?");
+        let text = tf(S::ShareAsk, &[&client, &sharing_what(what)]);
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new().name("gy-share-prompt".into()).spawn(move || {
-            let t = WStr::new(&text);
+            let body = WStr::new(&text);
+            let title = WStr::new(t(S::ShareTitle));
             // SAFETY: an ownerless modal message box; the strings outlive the call.
-            let r = unsafe { MessageBoxW(HWND::default(), t.pcwstr(), w!("gety-reimpl \u{2014} data sharing"), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) };
+            let r = unsafe { MessageBoxW(HWND::default(), body.pcwstr(), title.pcwstr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) };
             let _ = tx.send(if r == IDYES { Consent::Allow } else { Consent::Deny });
         });
         if spawned.is_err() {

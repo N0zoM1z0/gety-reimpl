@@ -1,8 +1,9 @@
 //! Startup, single instance, the hidden main window (tray, hotkey,
 //! wake-up messages, UI callbacks) and the state shared with the workers.
 
+use crate::i18n::{S, t, tf};
 use crate::util::{WStr, hwnd_of, log, post};
-use crate::{actions, model, searchwin, settingswin, tray, util};
+use crate::{actions, i18n, model, searchwin, settingswin, tray, util, wizard};
 use gy_host::{Engine, Paths};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -63,7 +64,7 @@ impl Shared {
             engine: Mutex::new(None),
             engine_cv: Condvar::new(),
             failed: Mutex::new(None),
-            status: Mutex::new(StatusCache { text: "Starting…".into(), click_action: "show_preview".into(), ..Default::default() }),
+            status: Mutex::new(StatusCache { text: t(S::StatusStarting).into(), click_action: "show_preview".into(), ..Default::default() }),
             selftest,
             hotkey_error: Mutex::new(None),
         })
@@ -173,7 +174,21 @@ pub fn report_error(owner: HWND, msg: &str) {
 
 /// The error text of a dispatch response, if it failed.
 pub fn error_of(v: &Value) -> Option<String> {
-    (v["ok"] != Value::Bool(true)).then(|| v["error"]["message"].as_str().unwrap_or("the operation failed").to_string())
+    (v["ok"] != Value::Bool(true)).then(|| v["error"]["message"].as_str().unwrap_or(t(S::OperationFailed)).to_string())
+}
+
+/// Switch the UI language to the `general.language` value `setting`:
+/// the search window repaints in it, the settings window reopens in it,
+/// windows opened later use it.
+pub fn apply_language(setting: &str) {
+    let lang = util::resolve_language(setting);
+    if lang == i18n::current() {
+        return;
+    }
+    i18n::set(lang);
+    searchwin::language_changed();
+    refresh_status();
+    on_ui(settingswin::reopen);
 }
 
 /// Add a folder source (after the folder picker), then refresh.
@@ -182,7 +197,7 @@ pub fn add_folder(owner: HWND, path: String, then: impl FnOnce(Result<String, St
     dispatch("connector.add", serde_json::json!({"path": path}), move |v| {
         let r = match error_of(&v) {
             Some(e) => {
-                report_error(hwnd_of(owner), &format!("Cannot add the folder: {e}"));
+                report_error(hwnd_of(owner), &tf(S::CannotAddFolder, &[&e]));
                 Err(e)
             }
             None => Ok(v["result"]["id"].as_str().unwrap_or("").to_string()),
@@ -250,10 +265,9 @@ pub fn register_hotkey(text: &str) -> Result<(), String> {
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
     }
     let r = match model::parse_hotkey(text) {
-        None => Err(format!("\"{text}\" is not a hotkey (examples: Alt+Space, Ctrl+Shift+F)")),
+        None => Err(tf(S::HotkeyInvalid, &[&text])),
         // SAFETY: plain registration on our window.
-        Some((mods, vk)) => unsafe { RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk) }
-            .map_err(|e| format!("{text} is taken by another program ({e})")),
+        Some((mods, vk)) => unsafe { RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk) }.map_err(|e| tf(S::HotkeyTaken, &[&text, &e])),
     };
     if let Err(e) = &r {
         log(&format!("hotkey: {e}"));
@@ -293,13 +307,16 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_APP_ENGINE => {
             if wparam.0 == 0 {
                 let msg = shared().failed.lock().unwrap().clone().unwrap_or_default();
-                report_error(hwnd, &format!("gety-reimpl cannot start its host:\n\n{msg}\n\nIs `gy serve` already running on this profile?"));
+                report_error(hwnd, &tf(S::CannotStartHost, &[&msg]));
                 // SAFETY: closing our own window ends the app.
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
             } else {
                 refresh_status();
+                if !shared().selftest {
+                    wizard::offer_if_needed();
+                }
             }
         }
         WM_APP_QUIT => {
@@ -316,6 +333,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_DESTROY => {
             settingswin::close();
+            wizard::close();
             searchwin::destroy();
             tray::remove(hwnd);
             // SAFETY: ends the message loop.
@@ -382,6 +400,8 @@ fn init_process() -> windows::core::Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // Drag and drop needs OLE on the UI thread.
+        windows::Win32::System::Ole::OleInitialize(None)?;
         let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
         let _ = InitCommonControlsEx(&icc);
     }
@@ -417,6 +437,9 @@ pub fn run() -> windows::core::Result<i32> {
         return Ok(0);
     }
 
+    // The settings as stored at startup: the UI language and the hotkey.
+    let settings = gy_host::settings::Settings::open(&paths.settings());
+    i18n::set(util::resolve_language(&settings.str("general.language")));
     let shared = Shared::new(paths.clone(), false);
     let main = create_ui(&shared)?;
     {
@@ -438,7 +461,7 @@ pub fn run() -> windows::core::Result<i32> {
             .ok();
     }
     tray::add(main);
-    let hotkey = gy_host::settings::Settings::open(&paths.settings()).str("general.hotkey");
+    let hotkey = settings.str("general.hotkey");
     let _ = register_hotkey(if hotkey.is_empty() { "Alt+Space" } else { &hotkey });
     if args.iter().any(|a| a == "--show") {
         post(main, WM_APP_SHOW, 0, 0);

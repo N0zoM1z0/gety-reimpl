@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))] // used by the Windows UI modules
 
+use crate::i18n::{S, t, tf};
 use gy_catalog::FileType;
 use gy_host::search::SearchParams;
 use serde_json::Value;
@@ -81,15 +82,32 @@ pub fn extension_of(path: &str) -> String {
 pub fn strategy_labels(bits: u32) -> Vec<&'static str> {
     let mut out = Vec::new();
     if bits & 1 != 0 {
-        out.push("Title");
+        out.push(t(S::BadgeTitle));
     }
     if bits & 2 != 0 {
-        out.push("Content");
+        out.push(t(S::BadgeContent));
     }
     if bits & 4 != 0 {
-        out.push("Semantic");
+        out.push(t(S::BadgeSemantic));
     }
     out
+}
+
+/// Whether an extension (lower case, no dot) is an image the preview
+/// decodes.
+pub fn is_image_ext(ext: &str) -> bool {
+    FileType::from_extension(ext) == Some(FileType::Image)
+}
+
+/// Size to show an image of `w`×`h` pixels in a `box_w`×`box_h` box: the
+/// aspect ratio is kept and the image is never enlarged beyond `max_up`
+/// times its own size. At least 1×1.
+pub fn fit_image(w: u32, h: u32, box_w: f32, box_h: f32, max_up: f32) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (1, 1);
+    }
+    let k = (box_w.max(1.0) / w as f32).min(box_h.max(1.0) / h as f32).min(max_up);
+    (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1))
 }
 
 /// The host's `semantic_status` of a response.
@@ -115,7 +133,7 @@ impl SemanticStatus {
     /// Notice shown above the results, if any.
     pub fn notice(self) -> Option<&'static str> {
         match self {
-            SemanticStatus::NotReady => Some("Semantic search is not ready yet: showing title and full-text matches."),
+            SemanticStatus::NotReady => Some(t(S::NoticeSemanticNotReady)),
             _ => None,
         }
     }
@@ -256,18 +274,28 @@ impl TypeFilter {
         TypeFilter::Images,
     ];
 
-    pub fn label(self) -> &'static str {
+    fn text(self) -> S {
         match self {
-            TypeFilter::All => "All types",
-            TypeFilter::Documents => "Documents",
-            TypeFilter::Pdf => "PDF",
-            TypeFilter::Word => "Word",
-            TypeFilter::Excel => "Excel",
-            TypeFilter::PowerPoint => "PowerPoint",
-            TypeFilter::Markdown => "Markdown",
-            TypeFilter::Text => "Text",
-            TypeFilter::Images => "Images",
+            TypeFilter::All => S::TypeAll,
+            TypeFilter::Documents => S::TypeDocuments,
+            TypeFilter::Pdf => S::TypePdf,
+            TypeFilter::Word => S::TypeWord,
+            TypeFilter::Excel => S::TypeExcel,
+            TypeFilter::PowerPoint => S::TypePowerPoint,
+            TypeFilter::Markdown => S::TypeMarkdown,
+            TypeFilter::Text => S::TypeText,
+            TypeFilter::Images => S::TypeImages,
         }
+    }
+
+    /// The label in the current language.
+    pub fn label(self) -> &'static str {
+        t(self.text())
+    }
+
+    /// The English label (a stable name for command-line options).
+    pub fn key(self) -> &'static str {
+        self.text().get(crate::i18n::Lang::En)
     }
 
     fn types(self) -> Vec<FileType> {
@@ -304,12 +332,12 @@ impl TimeFilter {
     pub const ALL: [TimeFilter; 4] = [TimeFilter::Any, TimeFilter::Week, TimeFilter::Month, TimeFilter::Year];
 
     pub fn label(self) -> &'static str {
-        match self {
-            TimeFilter::Any => "Any time",
-            TimeFilter::Week => "Past 7 days",
-            TimeFilter::Month => "Past 30 days",
-            TimeFilter::Year => "This year",
-        }
+        t(match self {
+            TimeFilter::Any => S::TimeAny,
+            TimeFilter::Week => S::TimeWeek,
+            TimeFilter::Month => S::TimeMonth,
+            TimeFilter::Year => S::TimeYear,
+        })
     }
 
     /// Lower bound as ISO 8601 for `update_time_from`, given the current
@@ -361,36 +389,36 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 
 /// `just now`, `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`,
 /// `Mar 4` (this year), `2025-03-04` (earlier), in local time.
-pub fn relative_time(t: i64, now: i64, offset_secs: i32) -> String {
-    let diff = now - t;
+pub fn relative_time(at: i64, now: i64, offset_secs: i32) -> String {
+    let diff = now - at;
     let day = |x: i64| (x + offset_secs as i64).div_euclid(86_400);
-    let days = day(now) - day(t);
+    let days = day(now) - day(at);
     if diff < 0 {
-        return absolute_date(t, now, offset_secs);
+        return absolute_date(at, now, offset_secs);
     }
     if diff < 60 {
-        return "just now".into();
+        return t(S::JustNow).into();
     }
     if diff < 3600 {
-        return format!("{} min ago", diff / 60);
+        return tf(S::MinutesAgo, &[&(diff / 60)]);
     }
     if days == 0 {
-        return format!("{} h ago", diff / 3600);
+        return tf(S::HoursAgo, &[&(diff / 3600)]);
     }
     if days == 1 {
-        return "yesterday".into();
+        return t(S::Yesterday).into();
     }
     if days < 7 {
-        return format!("{days} days ago");
+        return tf(S::DaysAgo, &[&days]);
     }
-    absolute_date(t, now, offset_secs)
+    absolute_date(at, now, offset_secs)
 }
 
-fn absolute_date(t: i64, now: i64, offset_secs: i32) -> String {
+fn absolute_date(at: i64, now: i64, offset_secs: i32) -> String {
     let civil = |x: i64| gy_core::time::civil_from_days((x + offset_secs as i64).div_euclid(86_400));
-    let (y, m, d) = civil(t);
+    let (y, m, d) = civil(at);
     let (ny, _, _) = civil(now);
-    if y == ny { format!("{} {d}", MONTHS[(m - 1) as usize]) } else { format!("{y:04}-{m:02}-{d:02}") }
+    if y == ny { tf(S::MonthDay, &[&MONTHS[(m - 1) as usize], &m, &d]) } else { format!("{y:04}-{m:02}-{d:02}") }
 }
 
 /// Local date and time: `2026-11-03 14:22`.
@@ -432,14 +460,23 @@ pub fn group_digits(n: u64) -> String {
 /// Human name of a document type: `PDF`, `Word`, `Folder`, `LOG file`.
 pub fn type_label(doc_type: &str, path: &str) -> String {
     if doc_type == "fs:folder" {
-        return "Folder".into();
+        return t(S::TypeFolder).into();
     }
     let ext = doc_type.strip_prefix("file:").map(str::to_string).unwrap_or_else(|| extension_of(path));
     match FileType::from_extension(&ext) {
-        Some(t) if t.label().eq_ignore_ascii_case(&ext) => t.label().to_string(),
-        Some(t) => format!("{} ({})", t.label(), ext.to_ascii_uppercase()),
-        None if ext.is_empty() => "File".into(),
-        None => format!("{} file", ext.to_ascii_uppercase()),
+        Some(ty) if ty.label().eq_ignore_ascii_case(&ext) => file_type_label(ty).to_string(),
+        Some(ty) => format!("{} ({})", file_type_label(ty), ext.to_ascii_uppercase()),
+        None if ext.is_empty() => t(S::TypeFile).into(),
+        None => tf(S::TypeExtFile, &[&ext.to_ascii_uppercase()]),
+    }
+}
+
+/// A file type's name in the current language (brand names stay).
+fn file_type_label(ty: FileType) -> &'static str {
+    match ty {
+        FileType::Text => t(S::TypeText),
+        FileType::Image => t(S::TypeImage),
+        other => other.label(),
     }
 }
 
@@ -447,25 +484,25 @@ pub fn type_label(doc_type: &str, path: &str) -> String {
 pub fn status_line(status: &Value) -> String {
     let i = &status["indexing"];
     if i.is_null() {
-        return "Starting…".into();
+        return t(S::StatusStarting).into();
     }
     let n = |k: &str| i[k].as_u64().unwrap_or(0);
-    let mut parts = vec![format!("{} documents indexed", group_digits(n("files")))];
+    let mut parts = vec![tf(S::StatusDocs, &[&group_digits(n("files"))])];
     if i["paused"] == Value::Bool(true) {
-        parts.insert(0, "Indexing paused".into());
+        parts.insert(0, t(S::StatusPaused).into());
     }
     if n("pending_extract") > 0 {
-        parts.push(format!("{} pending", group_digits(n("pending_extract"))));
+        parts.push(tf(S::StatusPending, &[&group_digits(n("pending_extract"))]));
     }
     let (done, pending) = (n("semantic_done"), n("semantic_pending"));
     if pending > 0 {
-        parts.push(format!("semantic {}/{}", group_digits(done), group_digits(done + pending)));
+        parts.push(tf(S::StatusSemantic, &[&group_digits(done), &group_digits(done + pending)]));
     }
     if n("failed") > 0 {
-        parts.push(format!("{} failed", group_digits(n("failed"))));
+        parts.push(tf(S::StatusFailed, &[&group_digits(n("failed"))]));
     }
     if let Some(e) = status["errors"].as_array().filter(|e| !e.is_empty()) {
-        parts.push(format!("{} error{}", e.len(), if e.len() == 1 { "" } else { "s" }));
+        parts.push(if e.len() == 1 { t(S::StatusOneError).into() } else { tf(S::StatusErrors, &[&e.len()]) });
     }
     parts.join(" · ")
 }
@@ -716,15 +753,16 @@ pub fn preview_data(hit: &Hit, doc: Option<&Value>, file_text: Option<String>, q
     let indexed = doc.and_then(|d| d["content"].as_str()).filter(|c| !c.trim().is_empty());
     let (full, mut note): (String, Option<String>) = match (indexed, file_text) {
         (Some(c), _) => (c.to_string(), None),
-        (None, Some(t)) => (t, Some("Showing the file's own text (no extracted text in the index yet).".to_string())),
+        (None, Some(text)) => (text, Some(t(S::OwnText).to_string())),
+        (None, None) if is_image_ext(&hit.extension()) => (String::new(), Some(t(S::ImageNoText).to_string())),
         (None, None) => {
             let state = doc.and_then(|d| d["extraction_status"].as_str()).unwrap_or("");
             let why = match state {
-                "pending" => "Its text has not been extracted yet.",
-                "failed" => "Its text could not be extracted.",
-                _ => "There is no extracted text for this document.",
+                "pending" => S::NoTextPending,
+                "failed" => S::NoTextFailed,
+                _ => S::NoTextNone,
             };
-            (String::new(), Some(format!("No preview: {why}")))
+            (String::new(), Some(t(why).to_string()))
         }
     };
     let title = doc.and_then(|d| d["title"].as_str()).map(str::to_string).unwrap_or_else(|| hit.title.text.clone());
@@ -734,8 +772,8 @@ pub fn preview_data(hit: &Hit, doc: Option<&Value>, file_text: Option<String>, q
     if let Some(size) = doc.and_then(|d| d["size"].as_u64()) {
         meta.push(format_size(size));
     }
-    if let Some(t) = doc.and_then(|d| d["update_time"].as_str()).and_then(parse_time).or(hit.updated) {
-        meta.push(format!("Updated {}", date_time(t, offset_secs)));
+    if let Some(when) = doc.and_then(|d| d["update_time"].as_str()).and_then(parse_time).or(hit.updated) {
+        meta.push(tf(S::Updated, &[&date_time(when, offset_secs)]));
     }
     let terms = query_terms(query);
     let focus = hit.focus_offset().or_else(|| find_terms(&full, &terms, 1).first().map(|&(s, _)| s as usize));
@@ -743,12 +781,7 @@ pub fn preview_data(hit: &Hit, doc: Option<&Value>, file_text: Option<String>, q
     let total = full.encode_utf16().count();
     let part_len = part.encode_utf16().count();
     if part_len < total {
-        note = Some(format!(
-            "Showing characters {}–{} of {} (a long document).",
-            group_digits(start as u64 + 1),
-            group_digits((start + part_len) as u64),
-            group_digits(total as u64)
-        ));
+        note = Some(tf(S::LongDocument, &[&group_digits(start as u64 + 1), &group_digits((start + part_len) as u64), &group_digits(total as u64)]));
     }
     let highlights = find_terms(part, &terms, PREVIEW_MAX_HIGHLIGHTS);
     let focus = focus.and_then(|f| f.checked_sub(start)).filter(|&f| f <= part_len).map(|f| f as u32);
@@ -940,6 +973,23 @@ mod tests {
         let f = p.focus.unwrap() as usize;
         assert_eq!(&p.text[f..f + 6], "budget");
         assert!(p.highlights.contains(&(f as u32, f as u32 + 6)));
+    }
+
+    #[test]
+    fn images_fit() {
+        assert!(is_image_ext("png") && is_image_ext("jpeg") && is_image_ext("avif") && !is_image_ext("pdf") && !is_image_ext(""));
+        assert_eq!(fit_image(4000, 3000, 400.0, 300.0, 2.0), (400, 300)); // shrink, same aspect
+        assert_eq!(fit_image(4000, 1000, 400.0, 300.0, 2.0), (400, 100)); // wide: width limits
+        assert_eq!(fit_image(1000, 4000, 400.0, 300.0, 2.0), (75, 300)); // tall: height limits
+        assert_eq!(fit_image(16, 16, 400.0, 300.0, 2.0), (32, 32)); // never more than 2x
+        assert_eq!(fit_image(120, 90, 400.0, 300.0, 2.0), (240, 180));
+        assert_eq!(fit_image(1, 5000, 400.0, 300.0, 2.0), (1, 300)); // at least one pixel
+        assert_eq!(fit_image(0, 10, 400.0, 300.0, 2.0), (1, 1));
+        // An image without text says so (not "no extracted text").
+        let hit = Hit { doc_type: "file:png".into(), path: "C:\\a\\b.png".into(), ..Default::default() };
+        let p = preview_data(&hit, Some(&serde_json::json!({"content": ""})), None, "", 0);
+        assert_eq!(p.note.as_deref(), Some("No text has been recognised in this image yet."));
+        assert!(p.meta.starts_with("Image (PNG)"), "{}", p.meta);
     }
 
     #[test]

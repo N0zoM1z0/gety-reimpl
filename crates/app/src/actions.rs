@@ -9,7 +9,7 @@
 use crate::util::{WStr, log, wide};
 use std::sync::Mutex;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -195,6 +195,77 @@ pub fn copy_file(hwnd: HWND, path: &str) -> bool {
         .is_ok();
         let _ = CloseClipboard();
         ok
+    }
+}
+
+/// The shell's data object for a file, as Explorer builds it for a drag:
+/// `CF_HDROP`, the shell ID list, file descriptors and contents, so the
+/// drop target (a folder, a mail, a chat window) picks what it reads.
+pub fn data_object(hwnd: HWND, path: &str) -> windows::core::Result<IDataObject> {
+    let abs = pidl(path).ok_or_else(|| windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "bad path"))?;
+    // SAFETY: COM calls on interfaces obtained here; the PIDL is freed below
+    // (the data object keeps its own copy).
+    let r = unsafe {
+        let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+        SHBindToParent(abs, Some(&mut child)).and_then(|folder: IShellFolder| {
+            let children = [child as *const ITEMIDLIST];
+            folder.GetUIObjectOf::<_, IDataObject>(hwnd, &children, None)
+        })
+    };
+    // SAFETY: allocated by SHParseDisplayName.
+    unsafe { CoTaskMemFree(Some(abs as *const _)) };
+    r
+}
+
+/// The file paths a data object carries as `CF_HDROP`.
+pub fn hdrop_paths(obj: &IDataObject) -> windows::core::Result<Vec<String>> {
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+    // SAFETY: the medium is released after reading; buffers are sized by the counts returned.
+    unsafe {
+        let mut medium = obj.GetData(&fmt)?;
+        let drop = HDROP(medium.u.hGlobal.0);
+        let n = DragQueryFileW(drop, u32::MAX, None);
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let len = DragQueryFileW(drop, i, None) as usize;
+            let mut buf = vec![0u16; len + 1];
+            DragQueryFileW(drop, i, Some(&mut buf));
+            out.push(crate::util::from_wide(&buf));
+        }
+        ReleaseStgMedium(&mut medium);
+        Ok(out)
+    }
+}
+
+/// Drag a file out of the window (Explorer, mail, chat apps): copy or
+/// link, never move. Modal until the drop; call without UI borrows held.
+/// Self-tests build and check the data object but never start the drag:
+/// `drag <path>` and `drag-hdrop <paths>` are recorded instead.
+pub fn drag_out(hwnd: HWND, path: &str) -> bool {
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK};
+    let obj = match data_object(hwnd, path) {
+        Ok(o) => o,
+        Err(e) => {
+            log(&format!("drag {path}: {e}"));
+            return false;
+        }
+    };
+    if record("drag", path) {
+        let paths = hdrop_paths(&obj).map(|p| p.join("|")).unwrap_or_else(|e| format!("error {e}"));
+        record("drag-hdrop", &paths);
+        return true;
+    }
+    // SAFETY: OLE is initialised on this (UI) thread; the shell supplies
+    // the drop source and the drag image.
+    match unsafe { windows::Win32::UI::Shell::SHDoDragDrop(hwnd, &obj, None::<&windows::Win32::System::Ole::IDropSource>, DROPEFFECT_COPY | DROPEFFECT_LINK) } {
+        Ok(_) => true,
+        Err(e) => {
+            log(&format!("drag {path}: {e}"));
+            false
+        }
     }
 }
 

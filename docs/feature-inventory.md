@@ -12,7 +12,7 @@ unlimited here.
 | | Filters: hidden/system/temp, file-name and path globs, excluded extensions and groups, excluded folders | P1 | done (built-ins measured) | probe corpus 170/170 |
 | | File-type policies (built-in registry, enabled/ocr/semantic per type) | P1 | done; changing a policy reconciles the sources and the deep queue | `filetype` tests, `gy-host` tests |
 | | Custom connectors (Deno runtime, wire protocol 0.2.0, permission sandbox, GitHub/npm install, updates) | P6 | done: pinned Deno 2.8.1 downloaded on demand, own runner/SDK, sandbox flags, local/GitHub/npm installs, outdated/update with resyncs, scheduler; published `@gety-connectors/*` packages run unchanged | `gy-connect` tests (sample connector, fake GitHub/npm) |
-| | First-launch scope wizard | P5 | not started | — |
+| | First-launch scope wizard | P5 | done: known folders (Documents, Desktop, Downloads, Pictures) and fixed drives, *Add folder…*, Index / Skip, remembered; also from the tray menu | app self-test (temporary candidate folders), `scope` unit tests, `--screenshot --wizard` |
 | **Extraction** | Plain text with encoding detection, Markdown, HTML → Markdown | P2 | done | `gy-extract` tests |
 | | DOCX, PPTX, XLSX (cell anchors), ODF; also legacy DOC/PPT/XLS, EPUB, RTF | P2 | done | `gy-extract` tests |
 | | PDF text with pages and layout blocks | P2 | text and pages through PDFium (pinned build fetched on first use); layout blocks not yet | `gy-extract` PDF tests (with PDFium) |
@@ -37,9 +37,9 @@ unlimited here.
 | | Status: files, pending extraction, deep extraction, semantic progress, errors | P4 | done | `gy-host` tests |
 | | Rebuild a connector, offline asset packages, moving the data directory | P5 | done: `connector rebuild`, `gy assets export/import` (hash-checked packages of models and runtimes), `gy data move` (host stopped; copy, check, switch, remove) | `gy-host`, `gy-runtime` and `gy-connect` tests |
 | **Desktop** | Global hotkey, tray, single instance, search window, result list | P5 | done (filters, snippets, strategy badges, paging) | `--screenshot`, app self-test on a private desktop |
-| | Document preview with highlights (text, Markdown, PDF, Office, spreadsheets, images) | P5 | extracted text with highlights for every type with text; images and system preview handlers not yet | app self-test |
-| | Open, reveal, copy file, drag out, system preview | P5 | open, reveal, copy path, copy file, Explorer context menu; drag out and system preview not yet | app self-test (recorded effects) |
-| | Light / dark themes, localisation (en, zh-CN) | P5 | themes follow Windows; English only | `--screenshot --dark` |
+| | Document preview with highlights (text, Markdown, PDF, Office, spreadsheets, images) | P5 | extracted text with highlights for every type with text; images decoded with WIC (EXIF orientation, fit to the pane, ≤ 2×) above their recognised text | app self-test (decoded and drawn pixels), `--screenshot` |
+| | Open, reveal, copy file, drag out, system preview | P5 | done: open, reveal, copy path, copy file, Explorer context menu, drag out (shell data object, `CF_HDROP`, copy/link), system preview handlers (`F3`, out of process, unloaded on selection change / hide) | app self-test (recorded effects, data object read back, no-handler path, `.txt` handler when present) |
+| | Light / dark themes, localisation (en, zh-CN) | P5 | done: themes follow Windows; English and Simplified Chinese string table (`general.language`: auto / en / zh-CN), switched from Settings | `i18n` unit tests (every id in both languages), app self-test, `--screenshot --lang zh-CN` |
 | **Not implemented on purpose** | Account, login, subscription, monthly quotas | — | — | — |
 | | Telemetry (PostHog, event upload), Sentry crash reports, reporter | — | — | — |
 | | Auto-updater | — | — | — |

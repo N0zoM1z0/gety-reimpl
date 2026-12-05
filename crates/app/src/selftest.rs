@@ -6,15 +6,21 @@
 //! one) and refuses to start on the interactive desktop. It registers no hotkey and no tray icon, never hides on focus
 //! loss, and records file opens, Explorer and clipboard effects instead of
 //! performing them. The profile is `GY_HOME`; a small corpus is written
-//! into it. MCP client files are read from `APPDATA` / `USERPROFILE`, which
-//! the launcher points at temporary folders.
+//! into it (text, a PNG made here, a file type without a preview handler).
+//! MCP client files are read from `APPDATA` / `USERPROFILE`, which the
+//! launcher points at temporary folders. The scope wizard gets temporary
+//! folders as its candidates (never the user's real known folders), drags
+//! are checked on their data object (no drag loop starts), and the UI runs
+//! in English except for the language checks.
 
 use crate::app::{self, Shared};
+use crate::i18n::{self, Lang, S};
 use crate::model::{Filters, TypeFilter};
+use crate::scope::{self, Candidate, Kind};
 use crate::searchwin::{self, KEY_CTRL, KEY_SHIFT, WM_SW_KEY};
 use crate::settingswin as st;
 use crate::util::{self, WStr, post, pump_for, pump_until};
-use crate::{actions, integrations, tray};
+use crate::{actions, imaging, integrations, syspreview, tray, wizard};
 use gy_host::Paths;
 use gy_host::keys::Group;
 use std::fmt::Write as _;
@@ -24,7 +30,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
-use windows::Win32::UI::Controls::{LVM_GETITEMCOUNT};
+use windows::Win32::UI::Controls::LVM_GETITEMCOUNT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -98,7 +104,26 @@ fn write_corpus(dir: &std::path::Path) -> std::io::Result<()> {
     for i in 0..64 {
         std::fs::write(dir.join("items").join(format!("Budget item {i:02}.txt")), format!("Budget line item {i}: {} euros.\n", i * 100))?;
     }
+    // A type no preview handler is registered for (and no valid content).
+    std::fs::write(dir.join("Observatory memo.hwpx"), b"not a real HWPX document")?;
+    let png = dir.join(IMAGE_NAME);
+    imaging::write_png(&png.to_string_lossy(), &test_image()).map_err(std::io::Error::other)?;
     Ok(())
+}
+
+const IMAGE_NAME: &str = "Nebula photo.png";
+const IMAGE_W: u32 = 320;
+const IMAGE_H: u32 = 200;
+
+/// Left half red, right half blue.
+fn test_image() -> imaging::Pixels {
+    let mut data = Vec::with_capacity((IMAGE_W * IMAGE_H * 4) as usize);
+    for _ in 0..IMAGE_H {
+        for x in 0..IMAGE_W {
+            data.extend_from_slice(if x < IMAGE_W / 2 { &[0, 0, 255, 255] } else { &[255, 0, 0, 255] });
+        }
+    }
+    imaging::Pixels { width: IMAGE_W, height: IMAGE_H, data }
 }
 
 pub fn run(args: &[String]) -> windows::core::Result<i32> {
@@ -150,17 +175,40 @@ fn mb(bytes: u64) -> String {
 fn drive(paths: &Paths, args: &[String], r: &mut Report) -> Result<(), String> {
     let corpus = paths.base.join("selftest-corpus");
     write_corpus(&corpus).map_err(|e| format!("corpus: {e}"))?;
+    // No model downloads in a self-test: the test image is not sent to OCR,
+    // and semantic search (on) points at an empty model folder, so it stays
+    // "not ready" instead of fetching and loading the embedding model in
+    // the middle of the memory measurements.
+    let profile_settings = gy_host::settings::Settings::open(&paths.settings());
+    profile_settings.set_value("file_type_policies.image", serde_json::json!({"ocr": false}))?;
+    let no_model = paths.base.join("no-model");
+    let _ = std::fs::create_dir_all(&no_model);
+    profile_settings.set_value("general.semantic.model_dir", serde_json::json!(no_model.to_string_lossy()))?;
 
     // The host, as the app runs it (random API port: never clash with a real one).
     let engine = gy_runtime::start(paths.clone(), Some(0), false).map_err(|e| format!("host: {e}"))?;
     let shared = Shared::new(paths.clone(), true);
     shared.set_engine(engine.clone());
+    // English, whatever the machine's display language (the language
+    // checks below switch on purpose).
+    // SAFETY: plain query.
+    let ui_lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    r.info(format!("general.language = {:?}; `auto` here means {:?} (Windows display language {ui_lang:#06x})", engine.settings.str("general.language"), Lang::resolve("auto", ui_lang)));
+    // (`GY_SELFTEST_LANG=zh-CN` runs it in Chinese to measure memory; the
+    // checks that read English texts then fail.)
+    i18n::set(std::env::var("GY_SELFTEST_LANG").map_or(Lang::En, |l| Lang::resolve(&l, ui_lang)));
     let main = app::create_ui(&shared).map_err(|e| format!("windows: {e}"))?;
     let mutex_name = WStr::new(&util::instance_mutex_name(paths));
     // SAFETY: the single-instance mutex, held like a normal run holds it.
     let _mutex = unsafe { CreateMutexW(None, true, mutex_name.pcwstr()) }.map_err(|e| e.to_string())?;
     r.check("no hotkey registered", shared.hotkey_error.lock().unwrap().is_none(), "unexpected hotkey state");
     let (sw, edit) = searchwin::hwnds();
+
+    if skipped("wizard") {
+        r.info("wizard checks skipped (GY_SELFTEST_SKIP)");
+    } else {
+        wizard_checks(&engine, r, main, &paths.base, arg(args, "--capture").map(|p| p.replace(".png", "-wizard.png")));
+    }
 
     // Add the corpus the way the folder picker does.
     let added = Arc::new(AtomicBool::new(false));
@@ -367,6 +415,12 @@ fn drive(paths: &Paths, args: &[String], r: &mut Report) -> Result<(), String> {
     searchwin::set_filters(Filters::default());
     pump_until(WAIT, || !snap().searching);
 
+    if skipped("preview") {
+        r.info("image, drag and system preview checks skipped (GY_SELFTEST_SKIP)");
+    } else {
+        preview_checks(sw, edit, r, &corpus, arg(args, "--capture").map(|p| p.replace(".png", "-image.png")));
+    }
+
     // Focus: Tab moves to the list, Space there toggles the preview.
     key(edit, VK_TAB);
     pump_until(Duration::from_secs(2), || snap().list_focus);
@@ -401,6 +455,15 @@ fn drive(paths: &Paths, args: &[String], r: &mut Report) -> Result<(), String> {
     memory(r, "five minutes after hiding (renderer released)");
     settings(&engine, r, arg(args, "--capture").map(|p| p.replace(".png", "-settings.png")));
     memory(r, "settings window closed");
+    // Before the tray checks: they read the English status line, and the
+    // idle measurement at the end then comes as long after the last use
+    // of the window as without these checks.
+    if skipped("language") {
+        r.info("language checks skipped (GY_SELFTEST_SKIP)");
+    } else {
+        language_checks(&engine, r, main, sw, edit, arg(args, "--capture").map(|p| p.replace(".png", "-zh.png")));
+        memory(r, "after the language checks (windows hidden or closed)");
+    }
 
     // Tray menu: status entry, pause / resume.
     let entries = tray::entries();
@@ -422,12 +485,16 @@ fn drive(paths: &Paths, args: &[String], r: &mut Report) -> Result<(), String> {
     r.check("CLI socket answers (gy status)", reply.as_ref().is_ok_and(|v| v["ok"] == true), format!("{reply:?}"));
     r.check("REST/MCP server is listening", engine.api_url.lock().unwrap().is_some(), "no API address");
 
+
     // Idle with every window hidden, after the release timer.
     post(sw, WM_TIMER, searchwin::TIMER_RELEASE, 0);
     pump_for(Duration::from_secs(3));
     let (p1, w1) = util::memory();
     r.info(format!("memory idle, window hidden (after use): private {}, working set {}", mb(p1), mb(w1)));
     r.check("idle private memory < 60 MB", p1 < 60 << 20, mb(p1));
+    // A few seconds later: background work after the last use has settled.
+    pump_for(Duration::from_secs(5));
+    memory(r, "idle, 8 s after the release (after use)");
 
     // Quit through the tray command: the loop ends, the host stops.
     tray::on_command(main, tray::CMD_QUIT);
@@ -435,6 +502,329 @@ fn drive(paths: &Paths, args: &[String], r: &mut Report) -> Result<(), String> {
     app::shutdown(&shared);
     r.check("quit stops the host and removes its record", !paths.host_record().exists(), "host record still present");
     Ok(())
+}
+
+/// Whether `GY_SELFTEST_SKIP` (comma list: wizard, preview, image, drag,
+/// system, language) names a group of checks (for measuring their cost).
+fn skipped(what: &str) -> bool {
+    std::env::var("GY_SELFTEST_SKIP").is_ok_and(|v| v.split(',').any(|s| s.trim().eq_ignore_ascii_case(what)))
+}
+
+fn click(hwnd: Option<HWND>, id: usize) {
+    if let Some(h) = hwnd {
+        post(h, WM_COMMAND, id | ((BN_CLICKED as usize) << 16), 0);
+    }
+}
+
+/// The scope wizard on the empty profile: offered, adds what is ticked,
+/// remembered; the tray entry opens it again; Skip adds nothing.
+fn wizard_checks(engine: &Arc<gy_host::Engine>, r: &mut Report, main: HWND, base: &std::path::Path, capture_to: Option<String>) {
+    let dir = base.join("wizard");
+    let mk = |n: &str| {
+        let p = dir.join(n);
+        let _ = std::fs::create_dir_all(&p);
+        p.to_string_lossy().into_owned()
+    };
+    let (docs, desk, down, extra, drive) = (mk("Documents"), mk("Desktop"), mk("Downloads"), mk("Extra"), mk("Drive"));
+    wizard::set_candidates_override(Some(vec![
+        Candidate::new(Kind::Known, "Documents", &docs, true),
+        Candidate::new(Kind::Known, "Desktop", &desk, true),
+        Candidate::new(Kind::Known, "Downloads", &down, false),
+        Candidate::new(Kind::Drive, "Test drive", &drive, false),
+    ]));
+    let state = scope::state_path(base);
+    r.check("wizard: due on an empty profile", scope::should_offer(engine.sources().len(), &scope::load_state(&state)), format!("{} sources", engine.sources().len()));
+    wizard::offer_if_needed();
+    pump_until(WAIT, || wizard::hwnd().is_some());
+    // SAFETY: plain query.
+    let visible = wizard::hwnd().is_some_and(|h| unsafe { IsWindowVisible(h) }.as_bool());
+    r.check("wizard: appears on an empty profile", visible, "no wizard window");
+    let (folders, drives) = (wizard::rows(wizard::ID_FOLDERS), wizard::rows(wizard::ID_DRIVES));
+    r.check(
+        "wizard: lists the folders and drives, known folders ticked",
+        folders.len() == 3 && drives.len() == 1 && folders[0].2 && folders[1].2 && !folders[2].2 && !drives[0].2,
+        format!("{folders:?} {drives:?}"),
+    );
+    if let (Some(png), Some(h)) = (&capture_to, wizard::hwnd()) {
+        match imaging::capture_window(h, png) {
+            Ok(()) => r.info(format!("captured the wizard to {png}")),
+            Err(e) => r.info(format!("wizard capture not available here: {e}")),
+        }
+    }
+    // Untick Desktop, tick Downloads, add a folder as the picker would.
+    wizard::set_row_checked(wizard::ID_FOLDERS, 1, false);
+    wizard::set_row_checked(wizard::ID_FOLDERS, 2, true);
+    let added = wizard::add_candidate(&extra);
+    let again = wizard::add_candidate(&docs.to_uppercase());
+    let rows = wizard::rows(wizard::ID_FOLDERS);
+    r.check("wizard: Add folder lists a folder once, ticked", added && !again && rows.len() == 4 && rows[3].2, format!("{rows:?}"));
+    click(wizard::hwnd(), wizard::ID_INDEX);
+    pump_until(WAIT, || wizard::hwnd().is_none());
+    let paths: Vec<String> = engine.sources().iter().map(|s| s.path.clone()).collect();
+    let want = [&docs, &down, &extra];
+    r.check(
+        "wizard: Index adds the ticked places (connector.add)",
+        wizard::hwnd().is_none() && paths.len() == 3 && want.iter().all(|w| paths.iter().any(|p| p.eq_ignore_ascii_case(w))),
+        format!("{paths:?}; message {:?}", wizard::message()),
+    );
+    r.check("wizard: the answer is remembered", scope::load_state(&state).wizard_done, "app-state.json not written");
+    wizard::offer_if_needed();
+    pump_for(Duration::from_millis(800));
+    r.check("wizard: not offered again", wizard::hwnd().is_none(), "offered a second time");
+    // The tray entry opens it any time; indexed places are marked; Skip adds nothing.
+    tray::on_command(main, tray::CMD_WIZARD);
+    pump_until(WAIT, || wizard::hwnd().is_some());
+    let rows = wizard::rows(wizard::ID_FOLDERS);
+    let marked: Vec<&(String, String, bool)> = rows.iter().filter(|r| r.0.contains("already indexed")).collect();
+    r.check("wizard: tray entry opens it, indexed places marked and unticked", marked.len() == 2 && marked.iter().all(|r| !r.2), format!("{rows:?}"));
+    click(wizard::hwnd(), wizard::ID_SKIP);
+    pump_until(WAIT, || wizard::hwnd().is_none());
+    r.check("wizard: Skip closes it and adds nothing", wizard::hwnd().is_none() && engine.sources().len() == 3, format!("{} sources", engine.sources().len()));
+    // Back to an empty profile for the rest of the run.
+    for s in engine.sources() {
+        let _ = engine.remove_source(&s.id);
+    }
+    app::refresh_status();
+    pump_until(WAIT, || engine.sources().is_empty());
+}
+
+/// Image preview, drag out and the system preview, on the search window.
+fn preview_checks(sw: HWND, edit: HWND, r: &mut Report, corpus: &std::path::Path, capture_to: Option<String>) {
+    let search = |q: &str, title: &str| {
+        let t = WStr::new(q);
+        // SAFETY: setting our own edit control's text (EN_CHANGE starts the search).
+        unsafe {
+            let _ = SetWindowTextW(edit, t.pcwstr());
+        }
+        pump_until(WAIT, || {
+            let s = snap();
+            s.query == q && !s.searching && s.titles.iter().any(|x| x == title)
+        });
+        let s = snap();
+        if let Some(i) = s.titles.iter().position(|x| x == title) {
+            for _ in s.selected..i {
+                key(edit, VK_DOWN);
+            }
+            pump_until(WAIT, || snap().selected == i);
+        }
+        snap().titles.get(snap().selected).is_some_and(|x| x == title)
+    };
+    if !snap().preview_open {
+        post(sw, WM_SW_KEY, b'P' as usize, KEY_CTRL);
+        pump_until(WAIT, || snap().preview_open);
+    }
+
+    // An image result: decoded on the worker, drawn in the pane.
+    let found = search("nebula", IMAGE_NAME);
+    if !skipped("image") {
+        image_checks(sw, r, found, capture_to);
+    }
+    if !skipped("drag") {
+        drag_checks(sw, r, corpus);
+    }
+    if !skipped("system") {
+        system_preview_checks(sw, r, &search);
+    }
+    // Back to the state the following checks expect.
+    let t = WStr::new("budget");
+    // SAFETY: setting our own edit control's text.
+    unsafe {
+        let _ = SetWindowTextW(edit, t.pcwstr());
+    }
+    pump_until(WAIT, || {
+        let s = snap();
+        s.query == "budget" && !s.searching && s.preview.is_some()
+    });
+}
+
+fn image_checks(sw: HWND, r: &mut Report, found: bool, capture_to: Option<String>) {
+    pump_until(WAIT, || snap().preview_image.is_some());
+    pump_for(Duration::from_millis(200));
+    // SAFETY: forcing the pending paint of our own window now.
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(sw);
+    }
+    let s = snap();
+    let aspect = s.preview_image.map_or(0.0, |(w, h)| w as f32 / h.max(1) as f32);
+    r.check(
+        "image preview: the PNG is decoded, scaled with its aspect, at most 2x",
+        found && s.preview_image.is_some_and(|(w, h)| w <= 2 * IMAGE_W && h <= 2 * IMAGE_H) && (aspect - 1.6).abs() < 0.02,
+        format!("found {found}, image {:?}, preview {:?}", s.preview_image, s.preview.as_ref().map(|p| &p.0)),
+    );
+    let sample = s.image_rect.and_then(|(l, t, rt, b)| {
+        let px = imaging::window_pixels(sw).ok()?;
+        let y = ((t + b) / 2.0) as u32;
+        Some((px.at((l + (rt - l) * 0.25) as u32, y)?, px.at((l + (rt - l) * 0.75) as u32, y)?))
+    });
+    let red = |p: [u8; 4]| p[2] > 200 && p[1] < 60 && p[0] < 60;
+    let blue = |p: [u8; 4]| p[0] > 200 && p[1] < 60 && p[2] < 60;
+    r.check("image preview: drawn in the pane (red left, blue right)", sample.is_some_and(|(a, b)| red(a) && blue(b)), format!("rect {:?}, pixels {sample:?}", s.image_rect));
+    if let Some(png) = &capture_to {
+        match imaging::capture_window(sw, png) {
+            Ok(()) => r.info(format!("captured the image preview to {png}")),
+            Err(e) => r.info(format!("image preview capture not available here: {e}")),
+        }
+    }
+    memory(r, "image preview shown");
+}
+
+/// Drag out: a press on a row and a move beyond the drag threshold build
+/// the shell's data object (checked, not dropped anywhere).
+fn drag_checks(sw: HWND, r: &mut Report, corpus: &std::path::Path) {
+    let s = snap();
+    let image_path = corpus.join(IMAGE_NAME).to_string_lossy().into_owned();
+    if let Some((_, row, title)) = s.rows.iter().find(|x| x.0 == s.selected).copied() {
+        let (x, y) = ((title[0] + 10.0) as i32, (title[3] + 4.0).min(row[3] - 2.0) as i32);
+        let at = |x: i32, y: i32| ((y as isize & 0xFFFF) << 16) | (x as isize & 0xFFFF);
+        post(sw, WM_LBUTTONDOWN, 0x0001, at(x, y));
+        post(sw, WM_MOUSEMOVE, 0x0001, at(x + 2, y + 1)); // within the threshold: no drag yet
+        post(sw, WM_MOUSEMOVE, 0x0001, at(x + 40, y + 30));
+        post(sw, WM_LBUTTONUP, 0, at(x + 40, y + 30));
+        pump_until(WAIT, || actions::recorded().iter().any(|e| e.starts_with("drag-hdrop")));
+    }
+    let rec = actions::recorded();
+    r.check(
+        "drag out: a row drag builds a CF_HDROP data object with the file",
+        rec.iter().filter(|e| e.starts_with("drag ")).count() == 1 && rec.contains(&format!("drag {image_path}")) && rec.contains(&format!("drag-hdrop {image_path}")),
+        format!("{:?}", rec.iter().filter(|e| e.starts_with("drag")).collect::<Vec<_>>()),
+    );
+    let cn = corpus.join("图书馆 计划.txt").to_string_lossy().into_owned();
+    let direct = actions::data_object(sw, &cn).and_then(|o| actions::hdrop_paths(&o));
+    r.check("drag out: the data object carries non-ASCII paths", direct.as_ref().is_ok_and(|p| *p == vec![cn.clone()]), format!("{direct:?}"));
+    memory(r, "after the drag checks");
+}
+
+fn system_preview_checks(sw: HWND, r: &mut Report, search: &dyn Fn(&str, &str) -> bool) {
+    // No handler registered: the pane says so.
+    if syspreview::handler_for("hwpx").is_some() {
+        r.info("a preview handler is registered for .hwpx here; the no-handler check is skipped");
+    } else {
+        let found = search("memo", "Observatory memo.hwpx");
+        post(sw, WM_SW_KEY, VK_F3.0 as usize, 0);
+        pump_until(WAIT, || snap().system_preview.starts_with("note:"));
+        let sp = snap().system_preview;
+        r.check("system preview: no handler registered is said in the pane", found && sp.starts_with("note:") && sp.contains(".hwpx"), &sp);
+        post(sw, WM_SW_KEY, VK_F3.0 as usize, 0);
+        pump_until(WAIT, || snap().system_preview == "off");
+        r.check("system preview: F3 again returns to the text preview", snap().system_preview == "off", snap().system_preview);
+    }
+
+    // System preview with the .txt handler, when the machine has one.
+    match syspreview::handler_for("txt") {
+        None => r.info("no preview handler is registered for .txt here; the handler check is skipped"),
+        Some(clsid) => {
+            let found = search("planning", "budget-2026.txt");
+            let t0 = std::time::Instant::now();
+            post(sw, WM_SW_KEY, VK_F3.0 as usize, 0);
+            pump_until(Duration::from_secs(60), || {
+                let s = snap().system_preview;
+                s == "active" || s.starts_with("note:")
+            });
+            let sp = snap().system_preview;
+            r.info(format!("system preview of a .txt ({clsid:?}): {sp} after {:.0} ms", t0.elapsed().as_secs_f64() * 1e3));
+            let ok = (sp == "active" && searchwin::system_preview_hosts() == 1) || sp.starts_with("note: The system preview failed");
+            r.check("system preview: the .txt handler loads (or says why not)", found && ok, format!("{sp}, {} host windows", searchwin::system_preview_hosts()));
+            // A new search changes the selection: the handler is unloaded.
+            search("budget", "Quarterly budget report.md");
+            pump_until(WAIT, || snap().system_preview == "off" && searchwin::system_preview_hosts() == 0);
+            r.check(
+                "system preview: unloaded when the selection changes",
+                snap().system_preview == "off" && searchwin::system_preview_hosts() == 0,
+                format!("{}, {} host windows", snap().system_preview, searchwin::system_preview_hosts()),
+            );
+        }
+    }
+    memory(r, "after the system preview checks");
+}
+
+/// Switching to Simplified Chinese and back through the settings window;
+/// the data-sharing control.
+fn language_checks(engine: &Arc<gy_host::Engine>, r: &mut Report, main: HWND, sw: HWND, edit: HWND, capture_to: Option<String>) {
+    let pick = |id: usize, index: usize| {
+        if let (Some(h), Some(c)) = (st::hwnd(), st::control(id)) {
+            // SAFETY: selecting in our own combo box, then telling its parent like a user's pick does.
+            unsafe {
+                SendMessageW(c, CB_SETCURSEL, WPARAM(index), LPARAM(0));
+            }
+            post(h, WM_COMMAND, id | ((CBN_SELCHANGE as usize) << 16), c.0 as isize);
+        }
+    };
+    let index_of = |list: &[(&str, S)], v: &str| list.iter().position(|(k, _)| *k == v).unwrap_or(0);
+    st::show();
+    pump_until(WAIT, || st::data().is_some_and(|d| !d.sources.is_empty()));
+    let title = || st::hwnd().map(util::window_text).unwrap_or_default();
+    pick(st::ID_LANGUAGE, index_of(&st::LANGUAGES, "zh-CN"));
+    pump_until(WAIT, || i18n::current() == Lang::ZhCn && title() == S::SettingsTitle.get(Lang::ZhCn) && st::data().is_some());
+    r.check(
+        "language: zh-CN saved and applied",
+        engine.settings.str("general.language") == "zh-CN" && i18n::current() == Lang::ZhCn,
+        format!("{:?} {:?}", engine.settings.str("general.language"), i18n::current()),
+    );
+    r.check("language: the settings window reopens in Chinese", title() == "gety-reimpl 设置", title());
+    pump_until(WAIT, || st::control_text(st::ID_MESSAGE).starts_with("语言"));
+    r.check("language: settings messages in Chinese", st::control_text(st::ID_MESSAGE).starts_with("语言"), st::control_text(st::ID_MESSAGE));
+
+    // Data sharing: ask every time, then back.
+    pick(st::ID_SHARING, index_of(&st::SHARING, "ask_every_time"));
+    pump_until(WAIT, || engine.settings.str("general.data_sharing_control") == "ask_every_time");
+    r.check("settings: data sharing \"Ask every time\"", engine.settings.str("general.data_sharing_control") == "ask_every_time", engine.settings.str("general.data_sharing_control"));
+    pick(st::ID_SHARING, index_of(&st::SHARING, "always_allow"));
+    pump_until(WAIT, || engine.settings.str("general.data_sharing_control") == "always_allow");
+    r.check("settings: data sharing \"Always allow\"", engine.settings.str("general.data_sharing_control") == "always_allow", engine.settings.str("general.data_sharing_control"));
+
+    // The search window, the tray menu and the wizard follow.
+    post(main, app::WM_APP_SHOW, 0, 0);
+    let t = WStr::new("budget");
+    // SAFETY: setting our own edit control's text.
+    unsafe {
+        let _ = SetWindowTextW(edit, t.pcwstr());
+    }
+    searchwin::set_filters(Filters { ty: TypeFilter::Markdown, ..Default::default() });
+    pump_until(WAIT, || {
+        let s = snap();
+        s.visible && !s.searching && s.count.contains("个结果")
+    });
+    pump_for(Duration::from_millis(200));
+    let s = snap();
+    r.check(
+        "language: the search window in Chinese",
+        s.cue == "按名称、内容或含义搜索文档…" && s.count.contains("个结果") && s.chips == ["所有来源", "Markdown", "任意时间"],
+        format!("cue {:?}, count {:?}, chips {:?}", s.cue, s.count, s.chips),
+    );
+    if let Some(png) = &capture_to {
+        match imaging::capture_window(sw, png) {
+            Ok(()) => r.info(format!("captured the zh-CN search window to {png}")),
+            Err(e) => r.info(format!("zh-CN capture not available here: {e}")),
+        }
+    }
+    let entries = || -> Vec<String> { tray::entries().into_iter().flatten().map(|(_, t, _)| t).collect() };
+    pump_until(WAIT, || entries().iter().any(|e| e.contains("已索引")));
+    let entries = entries();
+    r.check("language: the tray menu in Chinese", entries.iter().any(|e| e == "打开搜索") && entries.iter().any(|e| e.contains("已索引")), format!("{entries:?}"));
+    tray::on_command(main, tray::CMD_WIZARD);
+    pump_until(WAIT, || wizard::hwnd().is_some());
+    let heading = wizard::control(wizard::ID_HEADING).map(util::window_text).unwrap_or_default();
+    r.check("language: the wizard in Chinese", heading == "选择要索引的内容", &heading);
+    wizard::close();
+
+    // Back to English.
+    searchwin::set_filters(Filters::default());
+    pick(st::ID_LANGUAGE, index_of(&st::LANGUAGES, "en"));
+    pump_until(WAIT, || i18n::current() == Lang::En && title() == "gety-reimpl settings");
+    pump_until(WAIT, || !snap().searching && snap().count.contains("results"));
+    let s = snap();
+    r.check(
+        "language: back to English everywhere",
+        engine.settings.str("general.language") == "en" && title() == "gety-reimpl settings" && s.cue.starts_with("Search documents") && s.count.contains("results"),
+        format!("{:?} {:?} {:?} {:?}", engine.settings.str("general.language"), title(), s.cue, s.count),
+    );
+    st::close();
+    key(edit, VK_ESCAPE);
+    pump_until(WAIT, || snap().query.is_empty());
+    key(edit, VK_ESCAPE);
+    pump_until(WAIT, || !snap().visible);
+    // The status line follows within one status-thread round.
+    pump_until(WAIT, || tray::entries().into_iter().flatten().any(|(_, t, _)| t.contains("documents indexed")));
 }
 
 /// The settings window: sources, switches, keys and "Connect AI apps".
@@ -538,64 +928,7 @@ fn settings(engine: &Arc<gy_host::Engine>, r: &mut Report, capture_to: Option<St
     r.check("settings window closes", st::hwnd().is_none(), "still open");
 }
 
-/// Copy the live window into a PNG: the window draws itself into a memory
-/// DC (`WM_PRINTCLIENT`, our Direct2D path), its child controls through
-/// `WM_PRINT` at their positions.
+/// Copy the live window into a PNG (see [`imaging::window_pixels`]).
 fn capture(hwnd: HWND, out: &str) -> windows::core::Result<()> {
-    use windows::Win32::Graphics::Gdi::*;
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
-    use windows::core::{HSTRING, Interface};
-    const PRF_CHECKVISIBLE: isize = 0x1;
-    const PRF_NONCLIENT: isize = 0x2;
-    const PRF_CLIENT: isize = 0x4;
-    const PRF_ERASEBKGND: isize = 0x8;
-    const PRF_CHILDREN: isize = 0x10;
-    // SAFETY: GDI objects created, used and released here; the windows are
-    // ours (this thread); COM objects are local.
-    unsafe {
-        let mut rc = RECT::default();
-        GetClientRect(hwnd, &mut rc)?;
-        let (w, h) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(screen);
-        let bmp = CreateCompatibleBitmap(screen, w, h);
-        let old = SelectObject(mem, bmp);
-        SendMessageW(hwnd, WM_PRINTCLIENT, WPARAM(mem.0 as usize), LPARAM(PRF_CLIENT | PRF_ERASEBKGND));
-        let mut child = GetWindow(hwnd, GW_CHILD).unwrap_or_default();
-        while !child.0.is_null() {
-            if IsWindowVisible(child).as_bool() {
-                let mut cr = RECT::default();
-                let _ = GetWindowRect(child, &mut cr);
-                let mut pt = POINT { x: cr.left, y: cr.top };
-                let _ = ScreenToClient(hwnd, &mut pt);
-                let mut prev = POINT::default();
-                let _ = SetViewportOrgEx(mem, pt.x, pt.y, Some(&mut prev));
-                SendMessageW(child, WM_PRINT, WPARAM(mem.0 as usize), LPARAM(PRF_CHECKVISIBLE | PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN));
-                let _ = SetViewportOrgEx(mem, prev.x, prev.y, None);
-            }
-            child = GetWindow(child, GW_HWNDNEXT).unwrap_or_default();
-        }
-        SelectObject(mem, old);
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let bitmap = wic.CreateBitmapFromHBITMAP(bmp, None, WICBitmapIgnoreAlpha);
-        let _ = DeleteObject(bmp);
-        let bitmap = bitmap?;
-        let stream = wic.CreateStream()?;
-        stream.InitializeFromFilename(&HSTRING::from(out), 0x4000_0000)?;
-        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        encoder.Initialize(&stream.cast::<IStream>()?, WICBitmapEncoderNoCache)?;
-        let mut frame: Option<IWICBitmapFrameEncode> = None;
-        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        let frame = frame.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-        frame.Initialize(None)?;
-        frame.SetSize(w as u32, h as u32)?;
-        let mut fmt = GUID_WICPixelFormat32bppBGR;
-        frame.SetPixelFormat(&mut fmt)?;
-        frame.WriteSource(&bitmap.cast::<IWICBitmapSource>()?, std::ptr::null())?;
-        frame.Commit()?;
-        encoder.Commit()
-    }
+    imaging::capture_window(hwnd, out)
 }
