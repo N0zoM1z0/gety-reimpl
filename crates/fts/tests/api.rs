@@ -505,3 +505,21 @@ fn paged_documents_keep_their_pages() {
     let idx = Index::open(tmp.path()).unwrap();
     assert_eq!(idx.content_paged(7).unwrap().2, &pages[..3]);
 }
+
+#[test]
+fn title_only_matches_get_a_lead() {
+    let tmp = TempDir::new("lead");
+    let idx = Index::open(tmp.path()).unwrap();
+    idx.upsert(1, "The body talks about something else entirely.\n", Format::Plain).unwrap();
+    idx.upsert(2, "A budget line.", Format::Plain).unwrap();
+    idx.upsert(3, "", Format::Plain).unwrap();
+    let q = Query::parse("budget");
+    let r = idx.snippets_many_or_lead(&[1, 2, 3], &q, 2, 1, 162);
+    let s1 = &r[0].as_ref().unwrap().0;
+    assert_eq!((s1.len(), s1[0].text.as_str(), s1[0].highlights.len()), (1, "The body talks about something else entirely.", 0));
+    assert_eq!(r[1].as_ref().unwrap().0[0].highlights.len(), 1);
+    assert!(r[2].as_ref().unwrap().0.is_empty());
+    // Without a lead, or when no snippets are asked for: none.
+    assert!(idx.snippets_many(&[1], &q, 2, 1)[0].as_ref().unwrap().0.is_empty());
+    assert!(idx.snippets_many_or_lead(&[1], &q, 0, 1, 162)[0].as_ref().unwrap().0.is_empty());
+}

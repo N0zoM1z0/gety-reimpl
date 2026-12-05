@@ -104,6 +104,10 @@ impl Extractor for FileExtractor {
     }
 }
 
+/// Snippet of a document matched by its title only: its first UTF-16
+/// units (the reference's leads hold 162).
+const LEAD_UNITS: usize = 162;
+
 /// Candidates re-ranked with the proximity bonus.
 const PROXIMITY_RERANK: usize = 200;
 /// Text of each candidate scanned for the proximity bonus (bytes): enough
@@ -168,7 +172,7 @@ impl ContentIndex for Fts {
     }
     fn snippets_many(&self, keys: &[u64], q: &gy_text::Query, max: usize) -> Vec<Option<(Vec<Snippet>, bool, u32)>> {
         self.0
-            .snippets_many(keys, q, max, RERANK_THREADS)
+            .snippets_many_or_lead(keys, q, max, RERANK_THREADS, LEAD_UNITS)
             .into_iter()
             .map(|r| r.map(|(snips, f, pages)| (snips.into_iter().map(snippet).collect(), matches!(f, gy_fts::Format::Markdown), pages)))
             .collect()

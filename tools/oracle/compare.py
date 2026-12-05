@@ -69,7 +69,9 @@ def main():
         shared = set(ra) & set(oa)
         stats["scores"] += all(abs(ra[k]["match_score"] - oa[k]["match_score"]) < 1e-4 for k in shared)
         stats["strategies"] += all(ra[k]["matched_strategies"] == oa[k]["matched_strategies"] for k in shared)
-        stats["snippet_words"] += all(words(ra[k]["snippets"]) <= words(oa[k]["snippets"]) | words(ra[k]["snippets"]) and
+        # Snippets present on both sides or neither, and every highlighted
+        # reference word highlighted by us too.
+        stats["snippet_words"] += all(words(ra[k]["snippets"]) <= words(oa[k]["snippets"]) and
                                       (not ra[k]["snippets"]) == (not oa[k]["snippets"]) for k in shared)
         if show and not (same_set and order_ok):
             print(f"DIFF {q!r}: sets {'=' if same_set else '≠'} order {'=' if order_ok else '≠'}")

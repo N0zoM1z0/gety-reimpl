@@ -89,6 +89,22 @@ fn chunk_end(text: &str, start: usize) -> usize {
     (start + CHUNK / 2..limit).rev().find(|&i| matches!(b[i], b' ' | b'\t'..=b'\r')).map(|i| i + 1).unwrap_or_else(|| crate::store::floor_char_boundary(text, limit).max(start + 1))
 }
 
+/// The start of `text` as a snippet without highlights: at most `max`
+/// UTF-16 units (cut anywhere, as the reference cuts its leads), trailing
+/// whitespace dropped; `None` for blank text.
+pub fn lead(text: &str, max: usize) -> Option<Snippet> {
+    let (mut units, mut end) = (0, 0);
+    for (i, c) in text.char_indices() {
+        if units + c.len_utf16() > max {
+            break;
+        }
+        units += c.len_utf16();
+        end = i + c.len_utf8();
+    }
+    let t = text[..end].trim_end();
+    (!t.trim_start().is_empty()).then(|| Snippet { text: t.to_string(), utf16_offset: 0, utf16_len: gy_text::utf16_len(t), highlights: Vec::new(), hit_offset: 0, page: None })
+}
+
 /// Whether `text` can hold a token matching one of `terms`. Every token
 /// of ASCII text is a lower-cased piece of it (letter and digit runs), so
 /// an ASCII text holding none of the terms as a substring, case folded,
@@ -189,7 +205,7 @@ fn snippets_whole(text: &str, format: Format, q: &Query, max: usize) -> Vec<Snip
         let Some((_, _, _, i, j)) = best else { break };
         let (lo, hi) = regions[best_region];
         let (ws, we) = widen(text, &toks, hits[i], hits[j], lo, hi);
-        out.push(render(text, format, &toks, ws, we));
+        out.push(render(text, format, &toks, ws, we, terms.len()));
         regions.splice(best_region..=best_region, [(lo, ws), (we + 1, hi)].into_iter().filter(|r| r.0 < r.1));
     }
     out
@@ -254,26 +270,40 @@ fn widen(text: &str, toks: &[Tok], a: usize, b: usize, lo: usize, hi: usize) -> 
     (ws, we)
 }
 
-/// Build the snippet for tokens `ws..=we`.
-fn render(text: &str, format: Format, toks: &[Tok], ws: usize, we: usize) -> Snippet {
+/// Build the snippet for tokens `ws..=we` of a query of `n_terms` terms.
+fn render(text: &str, format: Format, toks: &[Tok], ws: usize, we: usize, n_terms: usize) -> Snippet {
     let (start, end) = (toks[ws].b0, toks[we].b1);
     // Highlights as byte ranges of the original text, merged across
     // punctuation-only joins.
     let mut hl: Vec<(usize, usize)> = Vec::new();
     let mut last_hit: Option<usize> = None;
-    for k in ws..=we {
+    // The whole query, its terms in order and apart by whitespace only, is
+    // one highlight (the reference highlights "quarterly budget report"
+    // whole, but "quarterly budget" or "report budget" word by word).
+    let phrase_at = |k: usize| {
+        (2..=64).contains(&n_terms)
+            && k + n_terms - 1 <= we
+            && (0..n_terms).all(|i| toks[k + i].hits & (1 << i) != 0)
+            && (k..k + n_terms - 1).all(|x| text[toks[x].b1..toks[x + 1].b0].chars().all(char::is_whitespace))
+    };
+    let mut k = ws;
+    while k <= we {
         let t = &toks[k];
         if t.hits == 0 {
+            k += 1;
             continue;
         }
+        // A phrase counts as one hit, which may still join its neighbours.
+        let last = if phrase_at(k) { k + n_terms - 1 } else { k };
         let joined = last_hit.is_some_and(|p| {
             toks[p].hl_end == toks[p].b1 && (p..k).all(|x| toks[x].b1 == toks[x + 1].b0 && (x == p || !toks[x].searchable))
         });
         match hl.last_mut() {
-            Some(r) if joined => r.1 = t.hl_end,
-            _ => hl.push((t.b0, t.hl_end)),
+            Some(r) if joined => r.1 = toks[last].hl_end,
+            _ => hl.push((t.b0, toks[last].hl_end)),
         }
-        last_hit = Some(k);
+        last_hit = Some(last);
+        k = last + 1;
     }
     let kept = match format {
         Format::Plain => vec![(start, end)],
@@ -367,6 +397,30 @@ fn markdown_kept(text: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_query_phrase_is_one_highlight() {
+        let text = "The quarterly budget report is late. A quarterly budget, then the report budget.";
+        let s = snippets(text, Format::Plain, &Query::parse("quarterly budget report"), 1);
+        // As the reference: the phrase whole; a partial or reordered run word by word.
+        assert_eq!(hl(&s[0]), ["quarterly budget report", "quarterly", "budget", "report", "budget"]);
+        let s = snippets("季度 预算 报表 和 预算", Format::Plain, &Query::parse("季度 预算 报表"), 1);
+        assert_eq!(hl(&s[0]), ["季度 预算 报表", "预算"]);
+        // One-term queries are unchanged.
+        assert_eq!(hl(&snippets("galaxy galaxy", Format::Plain, &Query::parse("galaxy"), 1)[0]), ["galaxy", "galaxy"]);
+    }
+
+    #[test]
+    fn leads_are_cut_by_utf16_units() {
+        let l = lead("Title-only match: the body talks about something else.\n", 162).unwrap();
+        assert_eq!((l.text.as_str(), l.utf16_offset, l.utf16_len), ("Title-only match: the body talks about something else.", 0, 54));
+        assert!(l.highlights.is_empty());
+        // Cut inside a word; a character of two units is not split.
+        assert_eq!(lead("abcdef", 4).unwrap().text, "abcd");
+        assert_eq!(lead("ab😀cd", 3).unwrap().text, "ab");
+        assert_eq!(lead("ab😀cd", 4).unwrap().utf16_len, 4);
+        assert!(lead(" \n ", 162).is_none());
+    }
 
     #[test]
     fn pre_filter_never_hides_a_match() {

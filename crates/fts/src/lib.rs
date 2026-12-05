@@ -683,6 +683,14 @@ impl Index {
     /// number of pages (0: not paged) of several documents, reading each
     /// compressed block once, in parallel.
     pub fn snippets_many(&self, keys: &[DocKey], q: &gy_text::Query, max: usize, threads: usize) -> Vec<Option<(Vec<Snippet>, Format, u32)>> {
+        self.snippets_many_or_lead(keys, q, max, threads, 0)
+    }
+
+    /// [`snippets_many`](Self::snippets_many), giving a document with
+    /// stored text but no matching window (a title-only match) its first
+    /// `lead` UTF-16 units as a snippet without highlights, as the
+    /// reference does; `lead` 0 (or `max` 0) gives none.
+    pub fn snippets_many_or_lead(&self, keys: &[DocKey], q: &gy_text::Query, max: usize, threads: usize, lead: usize) -> Vec<Option<(Vec<Snippet>, Format, u32)>> {
         // The first chunk of every document; documents with no match there
         // (long ones matching further on) are searched again over longer
         // prefixes, up to SNIPPET_SCAN bytes. Matches beyond that get no
@@ -694,7 +702,24 @@ impl Index {
             set_pages(&mut s, pages);
             (s, format, pages.len() as u32, cut)
         };
-        let mut out = self.map_paged_prefixes(keys, threads, snippet::CHUNK, &scan);
+        // The first pass also cuts the lead (every prefix starts at 0).
+        let first = |text: &str, format: Format, pages: &[u32], cut: bool| {
+            let mut l: Vec<Snippet> = if lead > 0 && max > 0 { snippet::lead(text, lead).into_iter().collect() } else { Vec::new() };
+            set_pages(&mut l, pages);
+            (scan(text, format, pages, cut), l.pop())
+        };
+        let firsts = self.map_paged_prefixes(keys, threads, snippet::CHUNK, &first);
+        let mut leads: Vec<Option<Snippet>> = Vec::with_capacity(keys.len());
+        // Per document: snippets, format, page count, whether the text was cut.
+        type Found = (Vec<Snippet>, Format, u32, bool);
+        let mut out: Vec<Option<Found>> = firsts
+            .into_iter()
+            .map(|r| {
+                let (o, l) = r.map_or((None, None), |(o, l)| (Some(o), l));
+                leads.push(l);
+                o
+            })
+            .collect();
         for step in [SNIPPET_SCAN / 4, SNIPPET_SCAN] {
             let again: Vec<usize> = (0..keys.len()).filter(|&i| out[i].as_ref().is_some_and(|(s, _, _, cut)| s.is_empty() && *cut)).collect();
             if again.is_empty() {
@@ -708,7 +733,17 @@ impl Index {
                 }
             }
         }
-        out.into_iter().map(|r| r.map(|(s, format, pages, _)| (s, format, pages))).collect()
+        out.into_iter()
+            .zip(leads)
+            .map(|(r, l)| {
+                r.map(|(mut s, format, pages, _)| {
+                    if s.is_empty() {
+                        s.extend(l);
+                    }
+                    (s, format, pages)
+                })
+            })
+            .collect()
     }
 
     /// Up to `max` snippets of `key` for `q`, best first; none when the

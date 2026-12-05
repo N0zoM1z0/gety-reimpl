@@ -76,7 +76,9 @@ pub trait ContentIndex: Send + Sync {
     fn snippets(&self, key: u64, q: &gy_text::Query, max: usize) -> Vec<Snippet>;
     /// Snippets, the Markdown flag and the page count (0: not paged) of
     /// several documents (a page of results); `None` for documents without
-    /// stored text.
+    /// stored text. A document with no matching window (matched by its
+    /// title) may get the start of its text as a snippet without
+    /// highlights, as the reference shows.
     fn snippets_many(&self, keys: &[u64], q: &gy_text::Query, max: usize) -> Vec<Option<(Vec<Snippet>, bool, u32)>> {
         keys.iter().map(|&k| self.content(k).map(|(_, md)| (self.snippets(k, q, max), md, 0))).collect()
     }

@@ -96,7 +96,7 @@ python3 -I tools/oracle/compare.py build/oracle/ref.jsonl build/ours/ours.jsonl 
 ```
 
 Current baselines to keep: lexical comparison 41/41 sets, 26/41 order,
-41/41 strategies; title comparison 41/41; app self-test all checks
+41/41 strategies, 40/41 snippet words; title comparison 41/41; app self-test all checks
 passing (84 with `GY_PDFIUM`) with idle private bytes around 12–19 MB.
 
 ## Where things are

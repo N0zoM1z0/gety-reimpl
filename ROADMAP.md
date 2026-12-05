@@ -97,6 +97,11 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
   exact bonus for every match) remain the structural option; not needed
   at these numbers. The audit of 2026-12-05 (same document) removed the
   other hot spots found in the host.
+- **Snippets** (40/41 queries highlight every word the reference
+  highlights; title-only matches get the reference's 162-unit lead, the
+  whole query phrase is one highlight): the long natural-language query
+  differs in window choice, and the reference also highlights non-final
+  words as prefixes ("we" in "were").
 - **Lexical order** (26/41 identical): the rest are title ties the
   reference breaks arbitrarily per process (not reproducible) and
   three-term content weights the BM25 probe does not pin down
