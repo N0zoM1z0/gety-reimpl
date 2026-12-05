@@ -106,6 +106,7 @@ pub struct Engine {
     /// Volume sources kept current from their change journal.
     pub(crate) journaled: Mutex<HashSet<String>>,
     extensions: RwLock<Vec<Arc<dyn crate::rpc::RpcExtension>>>,
+    sharing_gate: RwLock<Option<Arc<dyn crate::plug::SharingGate>>>,
 }
 
 impl Engine {
@@ -153,6 +154,7 @@ impl Engine {
             watchers: Mutex::new(Vec::new()),
             journaled: Mutex::new(HashSet::new()),
             extensions: RwLock::new(Vec::new()),
+            sharing_gate: RwLock::new(None),
         });
         if pause_live && let Some(sem) = &e.semantic {
             sem.pause(true);
@@ -161,6 +163,32 @@ impl Engine {
     }
 
     /// Serve more methods through the dispatcher (custom connectors).
+    /// Install the prompt that confirms data sharing (the desktop app).
+    pub fn set_sharing_gate(&self, gate: Option<Arc<dyn crate::plug::SharingGate>>) {
+        *self.sharing_gate.write().unwrap() = gate;
+    }
+
+    /// May the API/MCP client `client` receive `what`? `Ok` or an RPC error
+    /// (`data_sharing_unavailable|declined|cancelled`), following
+    /// `general.data_sharing_control`.
+    pub fn check_sharing(&self, client: &str, what: &str) -> Result<(), serde_json::Value> {
+        if self.settings.str("general.data_sharing_control") != "ask_every_time" {
+            return Ok(());
+        }
+        let gate = self.sharing_gate.read().unwrap().clone();
+        let Some(gate) = gate else {
+            return Err(crate::rpc::err(
+                "data_sharing_unavailable",
+                "data sharing needs confirmation, but no app is running to ask; run `gy config set general.data_sharing_control always_allow` to allow API and MCP access",
+            ));
+        };
+        match gate.ask(client, what) {
+            crate::plug::Consent::Allow => Ok(()),
+            crate::plug::Consent::Deny => Err(crate::rpc::err("data_sharing_declined", "the user declined to share this data")),
+            crate::plug::Consent::Cancel => Err(crate::rpc::err("data_sharing_cancelled", "the request was not confirmed")),
+        }
+    }
+
     pub fn register_extension(&self, ext: Arc<dyn crate::rpc::RpcExtension>) {
         self.extensions.write().unwrap().push(ext);
     }

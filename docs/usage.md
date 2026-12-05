@@ -164,5 +164,16 @@ gy config set general.semantic.model_dir "C:\Users\<you>\AppData\Roaming\ai.gety
 ```
 
 A vector store built with one model is rebuilt when the model changes.
+
+### Data sharing
+
+`gy config set general.data_sharing_control ask_every_time` makes every
+API or MCP request for document data (searches, document content) wait
+for a Yes/No prompt from the desktop app naming the client's key and the
+data asked for; unanswered prompts cancel the request after two minutes
+(`DATA_SHARING_CANCELLED`), a No answers `DATA_SHARING_DECLINED`, and
+`gy serve` without the app answers `DATA_SHARING_UNAVAILABLE`. Status,
+source and workspace listings are not gated; the `gy` command line is
+local and never asks.
 Turning semantic search off (`gy config set general.semantic.enabled
 false`) stops embedding and any model download.

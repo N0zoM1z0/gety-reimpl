@@ -97,3 +97,21 @@ pub trait SemanticIndex: Send + Sync {
         let _ = on;
     }
 }
+
+/// The user's answer to a data-sharing request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consent {
+    Allow,
+    Deny,
+    /// Not answered in time, or the prompt was dismissed.
+    Cancel,
+}
+
+/// Asks the user before an API or MCP client receives document data, when
+/// `general.data_sharing_control` is `ask_every_time` (the desktop app
+/// shows a prompt; a host without one refuses such requests).
+pub trait SharingGate: Send + Sync {
+    /// `client` names the key that made the request, `what` the data asked
+    /// for. Blocks until the user answers or the prompt times out.
+    fn ask(&self, client: &str, what: &str) -> Consent;
+}

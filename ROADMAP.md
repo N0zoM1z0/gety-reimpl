@@ -53,7 +53,7 @@ tool. Feature-level status lives in
 - [x] `gy-cli`: `gety`-compatible commands and JSON output; local socket endpoint (named pipe / Unix socket) and host record; `mcp-proxy` stdio bridge.
 - [x] REST `/api/v1` and MCP (Search, GetDoc, ListConnectors, ListWorkspaces) with API/MCP keys, LAN access switch; a host-served web UI.
 - [x] Workspaces, folder filters, facets (connector, extension, update time).
-- [ ] Data-sharing confirmation (`general.data_sharing_control = ask_every_time`).
+- [x] Data-sharing confirmation (`general.data_sharing_control = ask_every_time`): the desktop app asks before API/MCP clients receive document data; a headless host refuses such requests with the reference's error codes.
 
 **Gate:** the reference CLI's JSON and ours agree on the oracle corpus — met for the response shape and fields the comparison reads (`compare.py` parses both identically); MCP clients configured for the reference should work with our URL and key — the tools, their arguments and the error codes follow the reference's (`03-interfaces.md`), checked by our own MCP tests, not yet against a live reference client.
 

@@ -198,10 +198,11 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn auth(engine: &Engine, req: &Request) -> Option<Group> {
+/// The group and name of the request's bearer key.
+fn auth(engine: &Engine, req: &Request) -> Option<(Group, String)> {
     let h = req.header("authorization")?;
     let token = h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer "))?;
-    engine.keys.verify(token.trim())
+    engine.keys.verify_named(token.trim())
 }
 
 fn rpc_response(v: Value) -> Response {
@@ -211,6 +212,7 @@ fn rpc_response(v: Value) -> Response {
     let status = match v["error"]["kind"].as_str() {
         Some("resource_not_found" | "workspace_not_found") => 404,
         Some("request_validation_failed" | "unsupported_page_retrieval" | "page_out_of_range") => 400,
+        Some("data_sharing_declined" | "data_sharing_cancelled" | "data_sharing_unavailable") => 403,
         _ => 500,
     };
     Response::json(status, &json!({"error": {"code": v["error"]["kind"].as_str().unwrap_or("internal_error").to_uppercase(), "message": v["error"]["message"]}}))
@@ -229,11 +231,11 @@ fn route(engine: &Engine, req: &Request) -> Response {
     }
     let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
     if segs.first() == Some(&"mcp") {
-        if auth(engine, req) != Some(Group::Mcp) {
+        let Some((Group::Mcp, client)) = auth(engine, req) else {
             return Response::json(401, &json!({"error": {"code": "UNAUTHORIZED", "message": "a valid MCP key is required"}}));
-        }
+        };
         return match req.method.as_str() {
-            "POST" => crate::mcp::handle_http(engine, &req.body),
+            "POST" => crate::mcp::handle_http(engine, &req.body, &client),
             "DELETE" => Response::empty(204),
             _ => Response::empty(405),
         };
@@ -241,10 +243,21 @@ fn route(engine: &Engine, req: &Request) -> Response {
     if segs.len() < 2 || segs[0] != "api" || segs[1] != "v1" {
         return Response::json(404, &json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "no such route"}}));
     }
-    if auth(engine, req) != Some(Group::Api) {
+    let Some((Group::Api, client)) = auth(engine, req) else {
         return Response::json(401, &json!({"error": {"code": "UNAUTHORIZED", "message": "a valid API key is required"}}));
-    }
+    };
     let q = |k: &str| req.query.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+    // Document data needs the user's consent when they asked to be asked.
+    let shares = match (req.method.as_str(), &segs[2..]) {
+        (_, ["search"]) => Some(format!("search results for \"{}\"", q("query").or_else(|| q("q")).unwrap_or_default())),
+        ("GET", ["connectors", _, "docs", d, ..]) => Some(format!("the content of document {d}")),
+        _ => None,
+    };
+    if let Some(what) = shares
+        && let Err(e) = engine.check_sharing(&client, &what)
+    {
+        return rpc_response(e);
+    }
     let qs = |k: &str| -> Vec<String> { req.query.iter().filter(|(a, _)| a == k).flat_map(|(_, v)| v.split(',').map(str::to_string)).collect() };
     match (req.method.as_str(), &segs[2..]) {
         ("GET", ["search"]) => {

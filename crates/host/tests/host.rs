@@ -364,3 +364,58 @@ fn rest_workspaces_reindex_rebuild_and_time_filters() {
     e.stop();
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// Answers with a fixed consent and records what it was asked.
+struct Gate(gy_host::plug::Consent, Mutex<Vec<(String, String)>>);
+impl gy_host::plug::SharingGate for Gate {
+    fn ask(&self, client: &str, what: &str) -> gy_host::plug::Consent {
+        self.1.lock().unwrap().push((client.to_string(), what.to_string()));
+        self.0
+    }
+}
+
+#[test]
+fn data_sharing_asks_when_configured() {
+    use gy_host::plug::Consent;
+    let (e, base, docs) = setup("sharing");
+    e.add_source(&docs.to_string_lossy(), None).unwrap();
+    assert!(e.wait_idle(Duration::from_secs(10)));
+    let addr = gy_host::http::serve(e.clone(), 0, false).unwrap();
+    let key = e.dispatch(&json!({"method": "api.add", "params": {"name": "notes-bot"}}))["result"]["key"].as_str().unwrap().to_string();
+    let search = |q: &str| http(addr, &format!("GET /api/v1/search?query={q} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"));
+    let mcp_search = || {
+        let r = gy_host::mcp::handle_as(&e, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "Search", "arguments": {"query": "budget"}}}), "cursor").unwrap();
+        (r["result"]["isError"] == true, r["result"]["content"][0]["text"].as_str().unwrap_or("").to_string())
+    };
+
+    // Default: always allow, nobody is asked.
+    assert_eq!(search("budget").0, 200);
+    e.dispatch(&json!({"method": "config.set", "params": {"key": "general.data_sharing_control", "value": "ask_every_time"}}));
+
+    // Nobody to ask: refused with a hint.
+    let (st, body) = search("budget");
+    assert_eq!((st, body["error"]["code"].as_str()), (403, Some("DATA_SHARING_UNAVAILABLE")), "{body}");
+    let (is_err, text) = mcp_search();
+    assert!(is_err && text.contains("data_sharing_unavailable"), "{text}");
+    // Non-data routes stay open.
+    let (st, _) = http(addr, &format!("GET /api/v1/status HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"));
+    assert_eq!(st, 200);
+
+    let deny = Arc::new(Gate(Consent::Deny, Mutex::new(Vec::new())));
+    e.set_sharing_gate(Some(deny.clone()));
+    let (st, body) = search("budget");
+    assert_eq!((st, body["error"]["code"].as_str()), (403, Some("DATA_SHARING_DECLINED")), "{body}");
+    assert_eq!(deny.1.lock().unwrap()[0], ("notes-bot".to_string(), "search results for \"budget\"".to_string()));
+
+    let allow = Arc::new(Gate(Consent::Allow, Mutex::new(Vec::new())));
+    e.set_sharing_gate(Some(allow.clone()));
+    let (st, body) = search("budget");
+    assert_eq!((st, body["total_count"].as_u64()), (200, Some(2)), "{body}");
+    assert!(!mcp_search().0);
+    assert_eq!(allow.1.lock().unwrap().last().unwrap().0, "cursor");
+
+    e.set_sharing_gate(Some(Arc::new(Gate(Consent::Cancel, Mutex::new(Vec::new())))));
+    assert_eq!(search("budget").1["error"]["code"], "DATA_SHARING_CANCELLED");
+    e.stop();
+    let _ = std::fs::remove_dir_all(base);
+}

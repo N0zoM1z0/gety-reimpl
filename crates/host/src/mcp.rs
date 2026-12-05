@@ -66,7 +66,17 @@ pub fn tools() -> Value {
 /// Maximum characters of document text returned by one `GetDoc` call.
 const GETDOC_CHARS: usize = 60_000;
 
-fn call_tool(engine: &Engine, name: &str, args: &Value) -> Value {
+fn call_tool(engine: &Engine, name: &str, args: &Value, client: &str) -> Value {
+    let what = match name {
+        "Search" => Some(format!("search results for \"{}\"", args.get("query").and_then(Value::as_str).unwrap_or(""))),
+        "GetDoc" => Some(format!("the content of document {}", args.get("doc_id").and_then(Value::as_str).unwrap_or("?"))),
+        _ => None,
+    };
+    if let Some(what) = what
+        && let Err(e) = engine.check_sharing(client, &what)
+    {
+        return json!({"content": [{"type": "text", "text": serde_json::to_string(&e["error"]).unwrap_or_default()}], "isError": true});
+    }
     let rpc = match name {
         "Search" => {
             let mut p = json!({
@@ -134,6 +144,12 @@ fn call_tool(engine: &Engine, name: &str, args: &Value) -> Value {
 
 /// Handle one JSON-RPC message; `None` for notifications.
 pub fn handle(engine: &Engine, msg: &Value) -> Option<Value> {
+    handle_as(engine, msg, "MCP client")
+}
+
+/// [`handle`] for the client named `client` (its key's name), which
+/// data-sharing prompts show.
+pub fn handle_as(engine: &Engine, msg: &Value, client: &str) -> Option<Value> {
     let id = msg.get("id").cloned()?;
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(json!({}));
@@ -148,7 +164,7 @@ pub fn handle(engine: &Engine, msg: &Value) -> Option<Value> {
         "tools/list" => Ok(json!({"tools": tools()})),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            Ok(call_tool(engine, name, params.get("arguments").unwrap_or(&json!({}))))
+            Ok(call_tool(engine, name, params.get("arguments").unwrap_or(&json!({})), client))
         }
         "resources/list" => Ok(json!({"resources": []})),
         "prompts/list" => Ok(json!({"prompts": []})),
@@ -160,16 +176,16 @@ pub fn handle(engine: &Engine, msg: &Value) -> Option<Value> {
     })
 }
 
-pub fn handle_http(engine: &Engine, body: &[u8]) -> Response {
+pub fn handle_http(engine: &Engine, body: &[u8], client: &str) -> Response {
     let Ok(msg) = serde_json::from_slice::<Value>(body) else {
         return Response::json(400, &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}));
     };
     let reply = match &msg {
         Value::Array(batch) => {
-            let out: Vec<Value> = batch.iter().filter_map(|m| handle(engine, m)).collect();
+            let out: Vec<Value> = batch.iter().filter_map(|m| handle_as(engine, m, client)).collect();
             if out.is_empty() { None } else { Some(Value::Array(out)) }
         }
-        m => handle(engine, m),
+        m => handle_as(engine, m, client),
     };
     match reply {
         Some(v) => Response::json(200, &v),

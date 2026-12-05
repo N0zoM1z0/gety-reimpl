@@ -64,8 +64,13 @@ impl KeyStore {
 
     /// The group a presented secret belongs to, if it is a known key.
     pub fn verify(&self, secret: &str) -> Option<Group> {
+        self.verify_named(secret).map(|(g, _)| g)
+    }
+
+    /// The group and name of the key `secret`, if it is one.
+    pub fn verify_named(&self, secret: &str) -> Option<(Group, String)> {
         let h = hex_of(&sha256(secret.as_bytes()));
-        self.keys.lock().unwrap().iter().find(|k| constant_time_eq(k.sha256.as_bytes(), h.as_bytes())).map(|k| k.group)
+        self.keys.lock().unwrap().iter().find(|k| constant_time_eq(k.sha256.as_bytes(), h.as_bytes())).map(|k| (k.group, k.name.clone()))
     }
 
     fn save(&self, keys: &[KeyRecord]) -> std::io::Result<()> {

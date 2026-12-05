@@ -31,7 +31,7 @@ unlimited here.
 | | REST API `/api/v1` with API keys, LAN access option | P4 | done | `gy-host` tests |
 | | MCP server (Search, GetDoc, ListConnectors, ListWorkspaces) + stdio bridge | P4 | done (streamable HTTP, `gy mcp-proxy`) | `gy-host` tests |
 | | Writing MCP client configurations (Claude Desktop, Cursor, VS Code, …) | P5 | done for Claude Desktop, Cursor, VS Code (in-place, atomic, user entries kept) | `gy-app` integrations tests, app self-test |
-| | Data-sharing confirmation for API/MCP access | P4 | setting stored; the confirmation prompt not yet | — |
+| | Data-sharing confirmation for API/MCP access | P4 | done: with `ask_every_time` the desktop app asks per request (client name, data asked for); a host without a prompt refuses with `DATA_SHARING_UNAVAILABLE` | `gy-host` tests (stub prompts) |
 | | Unlimited GUI, CLI and MCP searches *(free; limited in the reference)* | P4 | by design | — |
 | **Indexing control** | Pause (for a period / until resumed), resume, boost, battery saver, thread priority | P4 | done (pause persists across restarts; OCR runs at background priority) | `gy-host` tests |
 | | Status: files, pending extraction, deep extraction, semantic progress, errors | P4 | done | `gy-host` tests |

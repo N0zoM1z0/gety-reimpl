@@ -426,6 +426,7 @@ pub fn run() -> windows::core::Result<i32> {
             .name("gy-host-start".into())
             .spawn(move || match gy_runtime::start(s.paths.clone(), None, false) {
                 Ok(e) => {
+                    e.set_sharing_gate(Some(Arc::new(crate::sharing::Prompt::default())));
                     s.set_engine(e);
                     post(hwnd_of(h), WM_APP_ENGINE, 1, 0);
                 }

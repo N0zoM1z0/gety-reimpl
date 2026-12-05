@@ -72,6 +72,8 @@ mod selftest;
 #[cfg(windows)]
 mod settingswin;
 #[cfg(windows)]
+mod sharing;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod util;
