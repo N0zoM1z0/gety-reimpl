@@ -13,9 +13,12 @@
 //! `key` is the host's document key, `chunk` the chunk's index in its
 //! document, `start..end` its byte range in the document text. A record
 //! with `scale == 0` deletes every earlier record of its key (written by
-//! [`Store::delete`]). Vectors are unit vectors quantised symmetrically
-//! per vector: `q = round(x / max|x| · 127)`, `scale = max|x| / 127`, so
-//! `cos(a, b) ≈ scale_a · scale_b · Σ q_a q_b`.
+//! [`Store::delete`]). Vectors are quantised symmetrically per vector,
+//! `q = round(x / max|x| · 127)`, with `scale = 1 / ‖q‖`, so
+//! `scale_a · scale_b · Σ q_a q_b` is exactly the cosine of the two int8
+//! vectors — the reference's similarity (it quantises the query the same
+//! way and compares int8 vectors by cosine; measured on its stored
+//! vectors, `docs/reverse-engineering/04-search.md`).
 //!
 //! The file is memory-mapped for searching (resident memory stays at what
 //! the OS caches) and compacted by [`Store::compact`] when deletes pile up.
@@ -37,7 +40,8 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 const MAGIC: &[u8; 4] = b"GYVS";
-const VERSION: u32 = 1;
+/// Format version; 2 stores `1/‖q‖` as the scale.
+pub const VERSION: u32 = 2;
 const HEADER: usize = 16;
 const FIXED: usize = 8 + 4 + 4 + 4 + 4;
 
@@ -85,12 +89,13 @@ fn record_size(dim: usize) -> usize {
     (FIXED + dim).next_multiple_of(8)
 }
 
-/// Quantise a vector (normalised first). Returns codes and scale.
+/// Quantise a vector: codes `round(x / max|x| · 127)` and scale `1 / ‖codes‖`.
 pub fn quantize(v: &[f32]) -> (Vec<i8>, f32) {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
-    let max = v.iter().map(|x| (x / norm).abs()).fold(0.0f32, f32::max).max(1e-12);
-    let q = v.iter().map(|x| ((x / norm) / max * 127.0).round().clamp(-127.0, 127.0) as i8).collect();
-    (q, max / 127.0)
+    let max = v.iter().map(|x| x.abs()).fold(0.0f32, f32::max).max(1e-30);
+    let q: Vec<i8> = v.iter().map(|x| (x / max * 127.0).round().clamp(-127.0, 127.0) as i8).collect();
+    let norm = q.iter().map(|&c| f32::from(c) * f32::from(c)).sum::<f32>().sqrt();
+    let scale = if norm > 0.0 { 1.0 / norm } else { f32::MIN_POSITIVE };
+    (q, scale)
 }
 
 impl Store {
@@ -359,11 +364,26 @@ impl Store {
             .collect()
     }
 
-    /// Best documents: the top `k` chunks grouped per key (best chunk
-    /// wins), best first.
-    pub fn search_docs(&self, query: &[f32], k: usize, filter: &(dyn Fn(u64) -> bool + Sync), threads: usize) -> Vec<(u64, f32)> {
-        let mut seen = HashSet::new();
-        self.search(query, k, filter, threads).into_iter().filter(|h| seen.insert(h.key)).map(|h| (h.key, h.score)).collect()
+    /// The `k` best documents scoring at least `min_score`, each scored by
+    /// its best chunk, best first. Chunk candidates are widened until `k`
+    /// distinct documents are found or the store is exhausted.
+    pub fn search_docs(&self, query: &[f32], k: usize, min_score: f32, filter: &(dyn Fn(u64) -> bool + Sync), threads: usize) -> Vec<(u64, f32)> {
+        let mut want = k.saturating_mul(4).max(16);
+        loop {
+            let hits = self.search(query, want, filter, threads);
+            let exhausted = hits.len() < want || hits.last().is_some_and(|h| h.score < min_score);
+            let mut seen = HashSet::new();
+            let docs: Vec<(u64, f32)> = hits
+                .into_iter()
+                .filter(|h| h.score >= min_score && seen.insert(h.key))
+                .map(|h| (h.key, h.score))
+                .take(k)
+                .collect();
+            if docs.len() >= k || exhausted {
+                return docs;
+            }
+            want = want.saturating_mul(4);
+        }
     }
 }
 
@@ -489,15 +509,19 @@ mod tests {
         assert_ne!(s.search(&q, 1, &|_| true, 1)[0].key, 7);
         s.delete(8).unwrap();
         assert_eq!(s.counts(), (49, 145));
-        let docs = s.search_docs(&v(999, dim), 10, &|_| true, 4);
+        let docs = s.search_docs(&v(999, dim), 10, f32::MIN, &|_| true, 4);
         assert_eq!(docs[0].0, 7);
         assert_eq!(docs.iter().filter(|d| d.0 == 7).count(), 1);
+        // k distinct documents even though each has three chunks; a floor
+        // drops weaker documents.
+        assert_eq!(docs.len(), 10);
+        assert!(s.search_docs(&v(999, dim), 10, 0.98, &|_| true, 4).iter().all(|d| d.1 >= 0.98));
         drop(s);
         let s = Store::open(&dir, dim).unwrap();
         assert_eq!(s.counts(), (49, 145));
         s.compact().unwrap();
         assert_eq!(s.counts(), (49, 145));
-        assert_eq!(s.search_docs(&v(999, dim), 1, &|_| true, 1)[0].0, 7);
+        assert_eq!(s.search_docs(&v(999, dim), 1, f32::MIN, &|_| true, 1)[0].0, 7);
         assert!(Store::open(&dir, 32).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }

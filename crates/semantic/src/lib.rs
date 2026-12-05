@@ -22,8 +22,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-/// Chunk hits a query asks for before grouping (the reference's value).
-pub const QUERY_CHUNKS: usize = 30;
+/// Documents a query returns at most (the reference's value).
+pub const QUERY_DOCS: usize = 30;
+/// Cosine similarity below which a document is not a semantic match. The
+/// reference's cut-off: on its own stored vectors, the documents it returns
+/// are exactly those at or above 0.70 (up to quantisation noise at the
+/// boundary), for the e5-style query/passage prefixes.
+pub const MIN_SIMILARITY: f32 = 0.70;
 /// Chunks embedded per batch.
 const BATCH: usize = 16;
 /// Tokens per embedded sequence (the model's limit).
@@ -266,7 +271,7 @@ impl SemanticIndex for Semantic {
     fn search(&self, query: &str, filter: &(dyn Fn(u64) -> bool + Sync), k: usize) -> Vec<(u64, f32)> {
         let Ok(mut v) = self.embed_texts(&[format!("{}{}", gy_embed::QUERY_PREFIX, query)]) else { return Vec::new() };
         let Some(q) = v.pop() else { return Vec::new() };
-        self.store.search_docs(&q, k.max(QUERY_CHUNKS), filter, self.threads)
+        self.store.search_docs(&q, k.max(1), MIN_SIMILARITY, filter, self.threads)
     }
 
     fn progress(&self) -> SemanticProgress {

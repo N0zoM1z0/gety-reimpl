@@ -176,15 +176,16 @@ fn model_files(paths: &Paths, settings: &gy_host::settings::Settings) -> (String
 }
 
 /// Open the vector store for `identity`; a store built with another model
-/// is discarded (its vectors are not comparable).
+/// or store format is discarded (its vectors are not comparable).
 fn open_semantic(paths: &Paths, identity: &str, dim: usize, loader: gy_semantic::Loader) -> std::io::Result<Arc<gy_semantic::Semantic>> {
     let dir = paths.vectors();
     let marker = dir.join("model.txt");
-    if std::fs::read_to_string(&marker).ok().as_deref() != Some(identity) && dir.exists() {
+    let identity = format!("{identity}\nstore v{}", gy_vector::VERSION);
+    if std::fs::read_to_string(&marker).ok().as_deref() != Some(identity.as_str()) && dir.exists() {
         std::fs::remove_dir_all(&dir)?;
     }
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(&marker, identity)?;
+    std::fs::write(&marker, &identity)?;
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 8);
     gy_semantic::Semantic::start(&dir, dim, loader, threads)
 }

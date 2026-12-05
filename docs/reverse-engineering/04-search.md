@@ -176,3 +176,35 @@ tokenizer registered with apsw; terms and per-document sizes only):
 - File-type policies: the full default table of extracted types (PDF,
   Office, code, images).
 - Filters, sort by update time, facets, folder scope, workspaces.
+
+## Semantic retrieval
+
+Measured on an oracle profile's own stored vectors
+(`tools/oracle/probe_semantic.py`: the query embedded with ONNX Runtime,
+the reference's int8 chunk vectors read from `chunks.embedding`):
+
+- The query is embedded as `"query: " + text` (mean pooling, unit length)
+  and quantised like the chunks, `round(x / max|x| · 127)`.
+- A document's similarity is the best cosine between the int8 query and
+  any of its int8 chunks (title chunk included). Other rules reproduce far
+  fewer ranks: cosine with an f32 query 574/688, raw int8 dot products
+  17/688, against 637/688 for the int8 cosine.
+- At most **30 documents** are returned (not 30 chunks), best first, and
+  only those with similarity **≥ 0.70**: on the queries cut by the
+  threshold, the lowest similarity returned is 0.697 and the highest dropped
+  0.700 — quantisation noise around 0.70. Queries such as `归档` or `budg`
+  get no or a single semantic hit.
+- The semantic rank enters the fusion as `0.7 / rank`.
+- ONNX Runtime with basic graph optimisation reproduces the reference's
+  ranks best (33/41 queries entirely, 30/41 with full optimisation): the
+  dynamically quantised model amplifies float rounding, so implementations
+  agree only to a cosine of ~0.995–0.999 per vector, and documents whose
+  similarities differ in the third decimal can swap places.
+
+Ours (`gy-semantic`, `gy-vector`) applies the same rules; stored scales are
+`1/‖q‖`, so scores are exactly the int8 cosine. With the reference's
+model read in place, our chunk vectors match the reference's at a median
+cosine of 0.9976 (minimum 0.990); over the 41 recorded queries the semantic
+document sets have a mean Jaccard of 0.94, 18/41 are identical, matched
+strategies agree on 34/41 and the top five results on 27/41. The rest are
+rank swaps between near-equal similarities.

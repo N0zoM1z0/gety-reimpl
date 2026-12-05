@@ -11,7 +11,7 @@ use std::path::Path;
 
 /// Candidates kept per path before fusion.
 const PATH_LIMIT: usize = 1000;
-/// Chunk hits the semantic path asks for (the reference uses 30).
+/// Documents the semantic path returns at most (the reference uses 30).
 const SEMANTIC_K: usize = 30;
 /// "Recently updated" tag window.
 const RECENT_SECS: u64 = 7 * 24 * 3600;
