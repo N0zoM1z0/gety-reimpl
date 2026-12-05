@@ -104,22 +104,28 @@ impl Engine {
                 Err(e) => err("resource_not_found", e),
             },
             "index.pause" => {
-                self.paused.store(true, Ordering::SeqCst);
-                if let Some(sem) = &self.semantic {
-                    sem.pause(true);
-                }
-                ok(json!({"paused": true}))
+                let now = crate::now_unix();
+                let until = match s(&p, "for") {
+                    None | Some("") => None,
+                    Some("1h") => Some((now + 3600) as u64),
+                    Some("today") => {
+                        // Next local midnight.
+                        let off = i64::from(crate::local_offset_secs(now));
+                        Some(((now + off).div_euclid(86_400) * 86_400 + 86_400 - off) as u64)
+                    }
+                    Some(other) => return err("request_validation_failed", format!("unsupported pause duration `{other}` (1h or today)")),
+                };
+                self.pause_ai(until);
+                ok(json!({"paused": true, "paused_until": until.map(crate::unix_to_rfc3339)}))
             }
             "index.resume" => {
-                self.paused.store(false, Ordering::SeqCst);
-                if let Some(sem) = &self.semantic {
-                    sem.pause(self.ai_paused());
-                }
+                self.resume_ai();
                 ok(json!({"paused": false}))
             }
             "index.boost" => {
-                self.boosting.store(true, Ordering::SeqCst);
-                ok(json!({"boosting": true}))
+                let on = !p["stop"].as_bool().unwrap_or(false);
+                self.boosting.store(on, Ordering::SeqCst);
+                ok(json!({"boosting": on}))
             }
             "config.list" => ok(json!(
                 self.settings.list().into_iter().map(|(k, v, a)| json!({"key": k, "value": v, "allowed_values": a})).collect::<Vec<_>>()
@@ -253,7 +259,7 @@ impl Engine {
                 "api": self.api_endpoint(),
             },
             "indexing": {
-                "complete": pending == 0 && deep == 0 && sem.pending == 0,
+                "complete": pending == 0 && deep == 0 && sem.pending == 0 && !self.reconciling(),
                 "files": files,
                 "pending_extract": pending,
                 "failed": failed,
@@ -261,7 +267,7 @@ impl Engine {
                 "semantic_done": sem.done,
                 "semantic_pending": sem.pending,
                 "paused": self.paused.load(Ordering::SeqCst),
-                "paused_until": Value::Null,
+                "paused_until": self.paused_until().map(crate::unix_to_rfc3339),
                 "boosting": self.boosting.load(Ordering::SeqCst),
             },
             "errors": errors,

@@ -252,3 +252,115 @@ fn deep_pass_waits_for_resume_and_adds_text() {
     e.stop();
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn timed_pause_survives_restart_and_facets_count_matches() {
+    let (e, base, docs) = setup("pause");
+    e.add_source(&docs.to_string_lossy(), None).unwrap();
+    assert!(e.wait_idle(Duration::from_secs(10)));
+
+    let r = e.dispatch(&json!({"method": "index.pause", "params": {"for": "fortnight"}}));
+    assert_eq!(r["error"]["kind"], "request_validation_failed", "{r}");
+    let r = e.dispatch(&json!({"method": "index.pause", "params": {"for": "1h"}}));
+    assert_eq!(r["result"]["paused"], true, "{r}");
+    let st = e.dispatch(&json!({"method": "status"}));
+    assert_eq!(st["result"]["indexing"]["paused"], true);
+    assert!(st["result"]["indexing"]["paused_until"].as_str().is_some_and(|s| s.len() >= 20), "{st}");
+
+    // Facets over every match, not just the page.
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "budget", "limit": 1, "facets": true}}));
+    let f = &r["result"]["facets"];
+    assert_eq!(r["result"]["results"].as_array().unwrap().len(), 1);
+    assert_eq!(f["connectors"][0]["count"], 2, "{f}");
+    let exts: Vec<&str> = f["extensions"].as_array().unwrap().iter().map(|x| x["value"].as_str().unwrap()).collect();
+    assert_eq!(exts, ["md", "txt"], "{f}");
+    assert_eq!(f["update_time"][0], json!({"value": "past_day", "count": 2}));
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "budget"}}));
+    assert!(r["result"].get("facets").is_none());
+
+    e.stop();
+    drop(e);
+    let parts = Parts { extractor: Some(Arc::new(TextExtractor)), content: Some(Arc::new(MemIndex::default())), semantic: None };
+    let e = Engine::open(Paths::at(base.join("profile")), parts).unwrap();
+    let st = e.dispatch(&json!({"method": "status"}));
+    assert_eq!(st["result"]["indexing"]["paused"], true, "{st}");
+    e.dispatch(&json!({"method": "index.resume"}));
+    let st = e.dispatch(&json!({"method": "status"}));
+    assert_eq!(st["result"]["indexing"]["paused"], false);
+    assert!(st["result"]["indexing"]["paused_until"].is_null());
+    let r = e.dispatch(&json!({"method": "index.boost", "params": {"stop": true}}));
+    assert_eq!(r["result"]["boosting"], false);
+    e.stop();
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// One HTTP/1.1 request on a fresh connection; returns (status, body).
+fn http(addr: std::net::SocketAddr, req: &str) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    let status = text[9..12].parse().unwrap();
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+#[test]
+fn rest_workspaces_reindex_rebuild_and_time_filters() {
+    let (e, base, docs) = setup("rest");
+    e.add_source(&docs.to_string_lossy(), None).unwrap();
+    assert!(e.wait_idle(Duration::from_secs(10)));
+    let addr = gy_host::http::serve(e.clone(), 0, false).unwrap();
+    let key = e.dispatch(&json!({"method": "api.add", "params": {"name": "t"}}))["result"]["key"].as_str().unwrap().to_string();
+
+    // REST: a key is required; search and status work with one.
+    let (st, _) = http(addr, "GET /api/v1/search?query=budget HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert_eq!(st, 401);
+    let (st, body) = http(addr, &format!("GET /api/v1/search?query=budget&ext=txt HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["total_count"], 1, "{body}");
+    assert_eq!(body["results"][0]["title"]["text"], "budget.txt");
+    let (st, body) = http(addr, &format!("GET /api/v1/status HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"));
+    assert_eq!((st, body["indexing"]["files"].as_u64()), (200, Some(2)), "{body}");
+
+    // Workspaces scope a search by name.
+    let sub = docs.join("sub").to_string_lossy().into_owned();
+    let r = e.dispatch(&json!({"method": "workspace.add", "params": {"id": "w1", "name": "Sub only", "folders": [sub]}}));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "budget", "workspace": "Sub only"}}));
+    assert_eq!(r["result"]["total_count"], 1, "{r}");
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "budget", "workspace": "nope"}}));
+    assert_eq!(r["ok"], false, "{r}");
+
+    // Update-time filters: everything was written just now.
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "budget", "update_time_to": "2001-01-01"}}));
+    assert_eq!(r["result"]["total_count"], 0, "{r}");
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "budget", "update_time_from": "2001-01-01"}}));
+    assert_eq!(r["result"]["total_count"], 2, "{r}");
+
+    // Re-extraction of one document picks up its new text; a rebuild
+    // re-reads the whole source.
+    let hit = e.dispatch(&json!({"method": "search", "params": {"query": "observatory"}}));
+    let doc_id = hit["result"]["results"][0]["doc_id"].as_str().unwrap().to_string();
+    std::fs::write(docs.join("sub/budget.txt"), "Quarterly budget for the planetarium.").unwrap();
+    let r = e.dispatch(&json!({"method": "doc.reindex", "params": {"connector_id": "folder_1", "doc_id": doc_id}}));
+    assert_eq!(r["result"]["accepted"], true, "{r}");
+    let mut seen = false;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(50));
+        if e.dispatch(&json!({"method": "search", "params": {"query": "planetarium"}}))["result"]["total_count"] == 1 {
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "reindex did not pick up the new text");
+    let r = e.dispatch(&json!({"method": "connector.rebuild", "params": {"id": "folder_1"}}));
+    assert_eq!(r["result"]["accepted"], true, "{r}");
+    assert!(e.wait_idle(Duration::from_secs(10)));
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "budget"}}));
+    assert_eq!(r["result"]["total_count"], 2, "{r}");
+    e.stop();
+    let _ = std::fs::remove_dir_all(base);
+}

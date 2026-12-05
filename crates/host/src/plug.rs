@@ -50,6 +50,11 @@ pub trait ContentIndex: Send + Sync {
     /// Ranked matches (best first, at most `limit`, 0 = all) and the total count.
     fn search(&self, q: &gy_text::Query, filter: &dyn Fn(u64) -> bool, limit: usize) -> (Vec<(u64, f64)>, usize);
     fn snippets(&self, key: u64, q: &gy_text::Query, max: usize) -> Vec<Snippet>;
+    /// Snippets and the Markdown flag of several documents (a page of
+    /// results); `None` for documents without stored text.
+    fn snippets_many(&self, keys: &[u64], q: &gy_text::Query, max: usize) -> Vec<Option<(Vec<Snippet>, bool)>> {
+        keys.iter().map(|&k| self.content(k).map(|(_, md)| (self.snippets(k, q, max), md))).collect()
+    }
     /// Stored text and whether it is Markdown.
     fn content(&self, key: u64) -> Option<(String, bool)>;
     fn contains(&self, key: u64) -> bool;

@@ -37,6 +37,46 @@ pub struct SearchParams {
     pub update_time_to: Option<String>,
     pub folders: Vec<String>,
     pub workspace: Option<String>,
+    /// Add `facets` (counts per connector, extension and update time) over
+    /// all matches.
+    pub facets: bool,
+}
+
+/// Per-stage timings of a search, logged when `GY_TRACE` is set.
+struct Trace(Option<(std::time::Instant, Vec<(&'static str, std::time::Duration)>)>);
+
+impl Trace {
+    fn new() -> Trace {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Trace((*ON.get_or_init(|| std::env::var_os("GY_TRACE").is_some())).then(|| (std::time::Instant::now(), Vec::new())))
+    }
+    fn mark(&mut self, stage: &'static str) {
+        if let Some((t, v)) = &mut self.0 {
+            v.push((stage, t.elapsed()));
+        }
+    }
+    fn finish(&self, query: &str) {
+        if let Some((_, v)) = &self.0 {
+            let mut last = std::time::Duration::ZERO;
+            let parts: Vec<String> = v
+                .iter()
+                .map(|(s, d)| {
+                    let x = format!("{s} {:.2}", (*d - last).as_secs_f64() * 1e3);
+                    last = *d;
+                    x
+                })
+                .collect();
+            crate::engine::log(&format!("search {query:?}: {} ms", parts.join(", ")));
+        }
+    }
+}
+
+/// One result's ranking data and snippets, ready to render.
+struct Hit {
+    score: f64,
+    strategies: u32,
+    snippets: Vec<crate::plug::Snippet>,
+    markdown: bool,
 }
 
 /// Which custom-connector documents a request may return.
@@ -129,6 +169,7 @@ impl Engine {
         let want = |s: &str| scopes.is_empty() || scopes.iter().any(|x| x == s);
         let semantic_requested = p.semantic.unwrap_or(true) && want("semantic") && self.settings.bool("general.semantic.enabled");
         let q = gy_text::Query::parse(&p.query);
+        let mut trace = Trace::new();
 
         let cat = self.catalog.read().unwrap();
         let (scope, cscope) = self.scope_for(p, &cat)?;
@@ -144,6 +185,7 @@ impl Engine {
         } else {
             Vec::new()
         };
+        trace.mark("title");
         let admits = |k: u64| {
             if k & crate::custom::CUSTOM_BIT != 0 {
                 return cscope.include && self.custom_admits(k, &cscope.connectors, &scope.extensions, scope.updated);
@@ -155,6 +197,7 @@ impl Engine {
             (Some(c), true) => c.search(&q, &admits, PATH_LIMIT).0.into_iter().map(|(k, _)| k).collect(),
             _ => Vec::new(),
         };
+        trace.mark("content");
         let (semantics, semantic_status) = match &self.semantic {
             Some(s) if semantic_requested && !p.query.trim().is_empty() => {
                 if s.ready() {
@@ -167,6 +210,7 @@ impl Engine {
             _ if !semantic_requested => (Vec::new(), "not_requested"),
             _ => (Vec::new(), "unavailable"),
         };
+        trace.mark("semantic");
         let mut fused = fuse(&titles, &contents, &semantics);
         let mtime_of = |k: u64| if k & crate::custom::CUSTOM_BIT != 0 { self.custom_doc(k).map(|d| d.2).unwrap_or(0) } else { cat.mtime(k as EntryId) };
         match (p.sort_by.as_deref(), p.sort_order.as_deref()) {
@@ -177,38 +221,98 @@ impl Engine {
         }
         let total = fused.len();
         let now_ft = gy_core::time::now_filetime();
-        let results: Vec<Value> = fused
+        let page: Vec<&gy_search::Fused<u64>> = fused.iter().skip(p.offset).take(limit).collect();
+        // Snippets of the whole page in one pass (each stored block read once).
+        let file_keys: Vec<u64> = page.iter().map(|f| f.key).filter(|k| k & crate::custom::CUSTOM_BIT == 0).collect();
+        let mut snips: std::collections::HashMap<u64, (Vec<crate::plug::Snippet>, bool)> = match &self.content {
+            Some(c) if !q.is_empty() => file_keys.iter().copied().zip(c.snippets_many(&file_keys, &q, 2)).filter_map(|(k, r)| r.map(|r| (k, r))).collect(),
+            Some(c) => file_keys.iter().copied().zip(c.snippets_many(&file_keys, &q, 0)).filter_map(|(k, r)| r.map(|(_, md)| (k, (Vec::new(), md)))).collect(),
+            None => Default::default(),
+        };
+        let results: Vec<Value> = page
             .iter()
-            .skip(p.offset)
-            .take(limit)
             .map(|f| {
                 if f.key & crate::custom::CUSTOM_BIT != 0 {
                     return self.render_custom_hit(f.key, &p.query, &q, f.score, f.strategies.0, now_ft);
                 }
-                self.render_hit(&cat, f.key as EntryId, &p.query, &q, f.score, f.strategies.0, now_ft)
+                let (s, md) = snips.remove(&f.key).unwrap_or_default();
+                self.render_hit(&cat, f.key as EntryId, &p.query, Hit { score: f.score, strategies: f.strategies.0, snippets: s, markdown: md }, now_ft)
             })
             .collect();
+        trace.mark("render");
+        let facets = p.facets.then(|| self.facets(&cat, &fused, now_ft));
+        trace.finish(&p.query);
         let summary = crate::keys::hex_of(&crate::keys::sha256(format!("{}{}", p.query, crate::now_rfc3339()).as_bytes()));
-        Ok(json!({
+        let mut out = json!({
             "summary_id": format!("{}-{}-{}-{}-{}", &summary[0..8], &summary[8..12], &summary[12..16], &summary[16..20], &summary[20..32]),
             "total_count": total,
             "offset": p.offset,
             "length": results.len(),
             "semantic_status": semantic_status,
             "results": results,
-        }))
+        });
+        if let Some(f) = facets {
+            out["facets"] = f;
+        }
+        Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_hit(&self, cat: &Catalog, id: EntryId, raw: &str, q: &gy_text::Query, score: f64, strategies: u32, now_ft: u64) -> Value {
+    /// Match counts per connector, file extension and update-time bucket.
+    fn facets(&self, cat: &Catalog, fused: &[gy_search::Fused<u64>], now_ft: u64) -> Value {
+        use std::collections::BTreeMap;
+        let mut connectors: BTreeMap<String, u64> = BTreeMap::new();
+        let mut exts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut time: BTreeMap<&'static str, u64> = BTreeMap::new();
+        const DAY: u64 = 24 * 3600 * 10_000_000;
+        let mut roots: std::collections::HashMap<EntryId, String> = std::collections::HashMap::new();
+        for f in fused {
+            let (connector, ext, mtime) = if f.key & crate::custom::CUSTOM_BIT != 0 {
+                let Some((c, doc, mtime)) = self.custom_doc(f.key) else { continue };
+                (c, doc.doc_type.strip_prefix("file:").map(str::to_string), mtime)
+            } else {
+                let id = f.key as EntryId;
+                let root = cat.root_of(id);
+                let c = roots.entry(root).or_insert_with(|| self.source_in(cat, id).map(|s| s.id).unwrap_or_default()).clone();
+                let name = cat.name(id);
+                let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).filter(|e| !e.is_empty() && !cat.is_dir(id));
+                (c, ext, cat.mtime(id))
+            };
+            *connectors.entry(connector).or_default() += 1;
+            if let Some(e) = ext {
+                *exts.entry(e).or_default() += 1;
+            }
+            let age = now_ft.saturating_sub(mtime);
+            let bucket = match age {
+                a if a < DAY => "past_day",
+                a if a < 7 * DAY => "past_week",
+                a if a < 30 * DAY => "past_month",
+                a if a < 365 * DAY => "past_year",
+                _ => "older",
+            };
+            *time.entry(bucket).or_default() += 1;
+        }
+        let list = |m: BTreeMap<String, u64>| -> Vec<Value> {
+            let mut v: Vec<(String, u64)> = m.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            v.into_iter().map(|(k, n)| json!({"value": k, "count": n})).collect()
+        };
+        let order = ["past_day", "past_week", "past_month", "past_year", "older"];
+        json!({
+            "connectors": list(connectors),
+            "extensions": list(exts),
+            "update_time": order.iter().filter_map(|b| time.get(b).map(|n| json!({"value": b, "count": n}))).collect::<Vec<_>>(),
+        })
+    }
+
+    fn render_hit(&self, cat: &Catalog, id: EntryId, raw: &str, hit: Hit, now_ft: u64) -> Value {
+        let Hit { score, strategies, snippets, markdown } = hit;
         let name = cat.name(id);
         let hl: Vec<Value> = title::highlights(name, raw)
             .into_iter()
             .map(|r| json!({"utf16_range": {"start": gy_text::utf16_len(&name[..r.start]), "end": gy_text::utf16_len(&name[..r.end])}}))
             .collect();
         let snippets: Vec<Value> = match &self.content {
-            Some(c) if !q.is_empty() => c
-                .snippets(id as u64, q, 2)
+            Some(_) => snippets
                 .into_iter()
                 .map(|s| {
                     json!({
@@ -220,8 +324,7 @@ impl Engine {
                 .collect(),
             _ => Vec::new(),
         };
-        let markdown = self.content.as_ref().and_then(|c| c.content(id as u64)).map(|(_, md)| md).unwrap_or(false);
-        let source = self.source_of(id);
+        let source = self.source_in(cat, id);
         let mtime = cat.mtime(id);
         let tags = if now_ft.saturating_sub(mtime) < RECENT_SECS * 10_000_000 { json!([{"type": "recently_updated"}]) } else { Value::Null };
         json!({

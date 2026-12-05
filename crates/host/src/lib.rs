@@ -43,6 +43,11 @@ pub fn now_rfc3339() -> String {
     gy_core::time::filetime_to_rfc3339(now - now % 10_000_000, local_offset_secs(now_unix()))
 }
 
+/// A Unix time (seconds) as local RFC 3339.
+pub fn unix_to_rfc3339(t: u64) -> String {
+    gy_core::time::filetime_to_rfc3339(gy_core::time::unix_to_filetime(t as i64), local_offset_secs(t as i64))
+}
+
 /// Offset of local time from UTC at the Unix time `t`, in seconds
 /// (daylight saving time included).
 pub fn local_offset_secs(t: i64) -> i32 {

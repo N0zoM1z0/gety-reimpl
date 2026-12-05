@@ -80,6 +80,7 @@ fn connection(engine: &Engine, stream: TcpStream, lan: bool) -> io::Result<()> {
         return Ok(());
     }
     stream.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+    stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut out = stream;
     loop {
@@ -162,8 +163,12 @@ fn write_response<W: Write>(w: &mut W, r: &Response, close: bool) -> io::Result<
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    w.write_all(head.as_bytes())?;
-    w.write_all(&r.body)?;
+    // One write per response: a separate small header segment followed by
+    // the body would wait for the client's delayed ACK (Nagle).
+    let mut buf = Vec::with_capacity(head.len() + r.body.len());
+    buf.extend_from_slice(head.as_bytes());
+    buf.extend_from_slice(&r.body);
+    w.write_all(&buf)?;
     w.flush()
 }
 
@@ -257,6 +262,7 @@ fn route(engine: &Engine, req: &Request) -> Response {
                 "sort_order": q("sort_order"),
                 "update_time_from": q("update_time_from"),
                 "update_time_to": q("update_time_to"),
+                "facets": q("facets").is_some_and(|v| v != "false"),
             });
             rpc_response(engine.dispatch(&json!({"method": "search", "params": params})))
         }

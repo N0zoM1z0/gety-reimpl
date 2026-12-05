@@ -42,7 +42,7 @@ const VALUE_OPTS: &[&str] = &[
     "-n", "--limit", "--offset", "-c", "--connector", "-e", "--ext", "--match-scope", "--sort-by", "--sort-order",
     "--update-time-from", "--update-time-to", "--folder", "-w", "--workspace", "--page-start", "--page-end", "--name",
     "--host", "--api-port", "--url", "--key", "-o", "--kind", "--github", "--npm", "--version", "--config", "--set",
-    "--schedule", "--every", "--at",
+    "--schedule", "--every", "--at", "--for",
 ];
 
 impl Args {
@@ -264,7 +264,12 @@ fn run(raw: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
                 "boost" => "index.boost",
                 _ => return Err("usage: gy index pause|resume|boost".into()),
             };
-            let r = call(&a, method, json!({}))?;
+            let params = match sub {
+                "pause" => json!({"for": a.opt(&["--for"])}),
+                "boost" => json!({"stop": a.flag("--stop")}),
+                _ => json!({}),
+            };
+            let r = call(&a, method, params)?;
             print(&a, &r, |v| println!("{v}"))
         }
         "api" | "mcp" => {

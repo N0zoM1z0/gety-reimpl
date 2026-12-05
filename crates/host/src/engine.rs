@@ -88,6 +88,8 @@ pub struct Engine {
     /// Set while the deep pass runs one document.
     deep_busy: AtomicBool,
     pub paused: AtomicBool,
+    /// End of a timed pause (Unix seconds).
+    paused_until: Mutex<Option<u64>>,
     /// AI work (OCR, embeddings) held back by the power governor.
     pub ai_held: AtomicBool,
     /// Set while the start-up reconciliation runs.
@@ -116,6 +118,8 @@ impl Engine {
         let workspaces: Vec<Workspace> = read_json(&paths.workspaces()).unwrap_or_default();
         let custom_ids: Vec<String> = sources.iter().filter(|s| s.kind == "custom").map(|s| s.id.clone()).collect();
         let custom = crate::custom::CustomStore::load(&paths.data, &custom_ids);
+        let pause: PauseState = read_json(&paths.data.join("indexing_pause.json")).unwrap_or_default();
+        let pause_live = pause.paused && pause.until.is_none_or(|u| (crate::now_unix() as u64) < u);
         let mut catalog = Catalog::load(&paths.catalog()).unwrap_or_default();
         catalog.set_policies(&settings.policies());
         let e = Arc::new_cyclic(|me| Engine {
@@ -136,7 +140,8 @@ impl Engine {
             deep: Mutex::new((VecDeque::new(), HashSet::new())),
             deep_wake: Condvar::new(),
             deep_busy: AtomicBool::new(false),
-            paused: AtomicBool::new(false),
+            paused: AtomicBool::new(pause_live),
+            paused_until: Mutex::new(if pause_live { pause.until } else { None }),
             ai_held: AtomicBool::new(false),
             reconciling: AtomicBool::new(true),
             boosting: AtomicBool::new(false),
@@ -149,6 +154,9 @@ impl Engine {
             journaled: Mutex::new(HashSet::new()),
             extensions: RwLock::new(Vec::new()),
         });
+        if pause_live && let Some(sem) = &e.semantic {
+            sem.pause(true);
+        }
         Ok(e)
     }
 
@@ -194,10 +202,14 @@ impl Engine {
     /// The source owning a catalog row.
     pub fn source_of(&self, id: EntryId) -> Option<SourceConfig> {
         let cat = self.catalog.read().unwrap();
-        let root = cat.root_of(id);
-        let name = cat.name(root).to_string();
-        drop(cat);
-        self.sources.read().unwrap().iter().find(|s| s.path.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(&name)).cloned()
+        self.source_in(&cat, id)
+    }
+
+    /// [`Engine::source_of`] with a catalog guard the caller already holds
+    /// (taking the lock again could deadlock behind a waiting writer).
+    pub fn source_in(&self, cat: &Catalog, id: EntryId) -> Option<SourceConfig> {
+        let name = cat.name(cat.root_of(id));
+        self.sources.read().unwrap().iter().find(|s| s.path.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(name)).cloned()
     }
 
     pub fn filter_for(&self, root_path: &str) -> Filter {
@@ -340,6 +352,13 @@ impl Engine {
         let filter = Filter::new(self.settings.filter_settings());
         let t = Instant::now();
         let mut cat = self.catalog.write().unwrap();
+        // Another walk of the same source (start-up reconciliation racing
+        // `add_source`) may have finished while we waited for the lock.
+        if gy_fs::find_root(&cat, Path::new(&s.path)).is_some() {
+            drop(cat);
+            self.resync_source(s);
+            return;
+        }
         match gy_fs::scan(&mut cat, Path::new(&s.path), &filter) {
             Ok((root, stats)) => {
                 let docs: Vec<EntryId> = cat.doc_ids().filter(|&d| cat.is_within(d, root)).collect();
@@ -753,8 +772,55 @@ impl Engine {
             if dirty && (idle || last_save.elapsed() > Duration::from_secs(60)) && last_save.elapsed() > Duration::from_secs(2) {
                 self.save();
                 last_save = Instant::now();
+                if idle && !self.reconciling.load(Ordering::SeqCst) {
+                    // A burst of indexing is over: hand the freed heap back.
+                    trim_heap();
+                }
+            }
+            let expired = self.paused_until.lock().unwrap().is_some_and(|u| crate::now_unix() as u64 >= u);
+            if expired {
+                self.resume_ai();
             }
         }
+    }
+
+    /// Pause AI indexing (OCR and embeddings; scanning and fast text
+    /// extraction continue) until `until` (Unix seconds) or until resumed.
+    /// The pause survives restarts.
+    pub fn pause_ai(&self, until: Option<u64>) {
+        self.paused.store(true, Ordering::SeqCst);
+        *self.paused_until.lock().unwrap() = until;
+        if let Some(sem) = &self.semantic {
+            sem.pause(true);
+        }
+        self.save_pause();
+    }
+
+    pub fn resume_ai(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        *self.paused_until.lock().unwrap() = None;
+        if let Some(sem) = &self.semantic {
+            sem.pause(self.ai_paused());
+        }
+        self.deep_wake.notify_all();
+        self.save_pause();
+    }
+
+    /// When a timed pause ends (Unix seconds).
+    pub fn paused_until(&self) -> Option<u64> {
+        *self.paused_until.lock().unwrap()
+    }
+
+    fn save_pause(&self) {
+        let state = PauseState { paused: self.paused.load(Ordering::SeqCst), until: self.paused_until() };
+        if let Err(e) = write_json(&self.paths.data.join("indexing_pause.json"), &state) {
+            self.error("settings", format!("cannot save the pause state: {e}"));
+        }
+    }
+
+    /// Whether the start-up reconciliation is still running.
+    pub fn reconciling(&self) -> bool {
+        self.reconciling.load(Ordering::SeqCst)
     }
 
     /// Persist the catalog and commit the content index.
@@ -819,6 +885,28 @@ fn absolute(p: &Path) -> String {
     let s = abs.to_string_lossy().into_owned();
     let t = s.trim_end_matches(['\\', '/']);
     if t.is_empty() || t.ends_with(':') { s } else { t.to_string() }
+}
+
+/// A pause of AI indexing as persisted in `indexing_pause.json`.
+#[derive(Default, Serialize, Deserialize)]
+struct PauseState {
+    paused: bool,
+    until: Option<u64>,
+}
+
+/// Return freed heap pages to the operating system (best effort).
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: glibc's malloc_trim only releases free memory.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    #[cfg(windows)]
+    // SAFETY: compacting the process heap only decommits free blocks.
+    unsafe {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+        HeapCompact(GetProcessHeap(), 0);
+    }
 }
 
 /// Drop the calling thread to background priority (best effort).
