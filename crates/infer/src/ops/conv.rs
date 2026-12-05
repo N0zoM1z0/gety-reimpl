@@ -538,6 +538,12 @@ fn depthwise_plane_impl(src: &[f32], taps: &[f32], bias: f32, g: &Geo<'_>, dst: 
         for i in 0..g.kh {
             let Some(ir) = g.in_row(y, i) else { continue };
             for (j, &(p, base, lo, hi)) in cols.iter().enumerate() {
+                // A column that only ever reads padding (tiny feature maps
+                // with wide pads) contributes nothing; its offset may even
+                // lie before the row.
+                if hi <= lo {
+                    continue;
+                }
                 let wv = taps[i * g.kw + j];
                 let prow = &phases[(p * g.h + ir) * wqs..(p * g.h + ir + 1) * wqs];
                 let s0 = (lo as isize + base) as usize;
@@ -757,6 +763,11 @@ mod tests {
             ([1, 5, 6, 7], [3, 5, 1, 1], 1, [1, 1], [1, 1], [0, 0, 0, 0], AutoPad::NotSet),
             ([1, 3, 6, 7], [2, 3, 1, 3], 1, [2, 1], [1, 1], [0, 1, 0, 1], AutoPad::NotSet),
             ([1, 2, 7, 7], [3, 2, 3, 3], 1, [2, 2], [1, 1], [0, 0, 0, 0], AutoPad::SameUpper),
+            // Depthwise on maps narrower than the padding (seen on 32-pixel
+            // wide OCR inputs deep in the detector).
+            ([1, 4, 2, 1], [4, 1, 5, 5], 4, [1, 1], [1, 1], [2, 2, 2, 2], AutoPad::NotSet),
+            ([1, 4, 3, 2], [4, 1, 5, 5], 4, [2, 2], [1, 1], [2, 2, 2, 2], AutoPad::NotSet),
+            ([1, 3, 1, 1], [3, 1, 3, 3], 3, [2, 2], [1, 1], [1, 1, 1, 1], AutoPad::NotSet),
         ];
         for threads in [1, 3] {
             crate::par::with_pool(threads, |par| {
