@@ -21,6 +21,30 @@ confirmed on that data; the open questions at the end are next.
 - HTML and Markdown are stored as Markdown (`content_format: markdown`),
   text as plain text.
 
+## Built-in file-system filters (measured)
+
+Probe corpus `tools/oracle/probe_filter.py` indexed by the reference into a
+separate profile (index only, no searches), read back with
+`tools/oracle/indexed_titles.py`; our filter reproduces the indexed set
+exactly (170/170 probe documents, 101/101 corpus documents and 27 folders).
+
+| Rule | Excluded | Kept |
+| --- | --- | --- |
+| hidden | `HIDDEN` attribute; any name starting with `.` (files and folders) | `dot.leading.txt` |
+| system | `SYSTEM` attribute | `READONLY` |
+| temporary | `~$*`; a *word component* `cache`, `cached`, `log`, `logs`, `temp`, `tmp` in a file or folder name (split at separators, digits and camelCase: `probeTmpFile.txt`, `probe_cache_under.txt`, `MyLogFolder/`); folders `node_modules`, `venv` | `caches`, `backup(s)`, `bak`, `precachepost.txt`, `_underscore.txt`, folders `build`, `dist`, `env`, `vendor` |
+| always (strings in the binary) | `%SystemRoot%`, `%ProgramData%`, `%ProgramW6432%`, `%ProgramFiles(x86)%`, `%USERPROFILE%\AppData`, `%SystemDrive%\Windows.old`, `$WINDOWS.~BT`, `$Windows.~WS`; folders named `WindowsApps`, `Windows Kits`, `Program Files`, `Program Files (x86)`, `ProgramData`; `**/nt_qq/nt_db/**`, `**/PDD/CmtData/**` | — |
+
+Built-in folder exclusions only apply *below* a source root: a source the
+user adds inside `AppData\Local\Temp` is indexed in full, and the `Temp`
+in its own path does not count (only entry names are split into words).
+
+The binary also carries an extraction *priority* table (not a filter):
+paths under `logs/`, `tmp/`, `cache(d)/`, `backups/`, `temp/`, `scoop/` and
+names like `readme.*`, `license.*`, `*.log`, `config.*`, `*.bak`, `_*` are
+extracted last; `OneDrive/`, `WeChat Files/`, `Downloads/`, `Documents/`,
+`Desktop/`, `Important/`, `Projects/`, `Work/`, `Study/` first.
+
 ## Matching
 
 | Observation | Evidence |
@@ -33,6 +57,20 @@ confirmed on that data; the open questions at the end are next.
 | Titles need every term | `quarterly budget report` matches the title `quarterly budget report.txt` but not `invoice budget notes.md` (that one ranks by content only, although its title highlight shows `budget`) |
 | CJK without spaces is found in content | `星系观测`, `望远镜`, `東京`, `검색` all match content |
 | Some very frequent words find nothing | `the` (in almost every document) → 0 lexical results |
+
+## Title ranking
+
+The title path is the keyword scorer of the Listary lineage on the file
+name (extension included):
+`1000·chars(query) − 10·chars(name) − Σ(100 + 2·byte_offset + 300 if not at a word start)`,
+every whitespace-separated keyword required as a contiguous run (so `budg`
+matches `budget`), case and diacritics folded, Han characters also by
+pinyin. Title ranks recovered from the recorded fused scores
+(`tools/oracle/decompose.py`) agree with `gy-search` on 41/41 queries
+(`tools/oracle/compare_title.py`). The reference orders equal title scores
+inconsistently between runs (`galaxy_gravity_155.html` and
+`galaxy_telescope_190.md` swap places), so ties are compared as sets; ours
+put the newer file first.
 
 ## Score fusion
 

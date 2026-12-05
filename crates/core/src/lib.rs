@@ -1,10 +1,14 @@
-//! Shared domain types used across the gety-reimpl crates.
+//! Shared domain types used across the gety-reimpl crates: document ids
+//! and types, match strategies, Win32 file attributes, time conversions.
 //!
 //! Everything here is plain data with no OS coupling so that every crate
 //! above it builds and tests on any host.
 
+pub mod attributes;
 pub mod doc;
+pub mod time;
 
+pub use attributes::FileAttributes;
 pub use doc::{DocType, FileRef, MatchStrategies};
 
 /// Errors shared by the library crates.

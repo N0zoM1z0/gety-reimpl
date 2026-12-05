@@ -34,12 +34,12 @@ first and macOS/Linux later.
 
 ```text
 gy-core      shared types: document ids, doc types, match strategies, errors      ✔ P0
-gy-matcher   title matching: keyword, prefix, pinyin (from lr-matcher)            P1
-gy-catalog   columnar document table, folder tree, snapshot + journal (from lr-index) P1
+gy-matcher   title matching: keyword, prefix, pinyin (from lr-matcher)            ✔ P1
+gy-catalog   columnar document table, types, filters, snapshot (from lr-index)    ✔ P1
 gy-fs        portable folder walker and change watchers (ReadDirectoryChangesW,
-             FSEvents, inotify) behind one trait                                  P1
-gy-ntfs      MFT reader and USN journal (from lr-ntfs; Windows parts gated)        P1
-gy-service   elevated read-only volume-handle broker (from lr-service, Windows)   P1
+             inotify, polling) and per-directory sync                             ✔ P1
+gy-ntfs      MFT reader and USN journal (from lr-ntfs; Windows parts gated)        ✔ P1
+gy-service   elevated read-only volume-handle broker (from lr-service, Windows)   ✔ P1
 gy-text      normalisation (case, diacritics, scripts), tokenizer (CJK aware),
              snippets with UTF-16 highlight ranges                                P2
 gy-extract   text extraction: plain text + encodings, Markdown, HTML→Markdown,

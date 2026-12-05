@@ -1,0 +1,16 @@
+[package]
+name = "gy-matcher"
+description = "Keyword, fuzzy and pinyin-aware string matchers with Listary-lineage scoring (shared by the reference's title matcher)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
+unicode-normalization = "0.1"
+memchr = "2"
+
+[lints]
+workspace = true

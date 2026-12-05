@@ -7,7 +7,7 @@
 //! --json --host npipe://…`).
 //!
 //! ```text
-//! gy-oracle run   --corpus <dir> --queries <file> [-n N] [--semantic on|off|both] [--work <dir>]
+//! gy-oracle run   --corpus <dir> --queries <file> [-n N] [--semantic on|off|both] [--match-scope S] [--work <dir>]
 //! gy-oracle serve [--work <dir>] [--for <seconds>]      # keep a host up for manual CLI use
 //! ```
 
@@ -89,13 +89,15 @@ mod win {
         queries: Option<PathBuf>,
         limit: usize,
         semantic: Vec<bool>,
+        /// Extra arguments for every `search` call (e.g. `--match-scope title`).
+        extra: Vec<String>,
         timeout: Duration,
         serve_for: Option<Duration>,
     }
 
     fn usage() -> io::Error {
         io::Error::other(
-            "usage: gy-oracle run --corpus <dir> --queries <file> [-n N] [--semantic on|off|both] \
+            "usage: gy-oracle run --corpus <dir> --queries <file> [-n N] [--semantic on|off|both] [--match-scope S] \
              [--work <dir>] [--gety <Gety.exe>] [--models-from <dir>] [--timeout <s>]\n       \
              gy-oracle serve [--work <dir>] [--for <seconds>]",
         )
@@ -115,6 +117,7 @@ mod win {
             queries: None,
             limit: 50,
             semantic: vec![false, true],
+            extra: Vec::new(),
             timeout: Duration::from_secs(1800),
             serve_for: None,
         };
@@ -136,6 +139,10 @@ mod win {
                         "both" => vec![false, true],
                         _ => return Err(usage()),
                     }
+                }
+                "--match-scope" => {
+                    o.extra.push("--match-scope".into());
+                    o.extra.push(next(&a, &mut args)?);
                 }
                 "--timeout" => o.timeout = Duration::from_secs(next(&a, &mut args)?.parse().map_err(|_| usage())?),
                 "--for" => o.serve_for = Some(Duration::from_secs(next(&a, &mut args)?.parse().map_err(|_| usage())?)),
@@ -373,6 +380,7 @@ mod win {
                 if !semantic {
                     args.push("--no-semantic-search");
                 }
+                args.extend(o.extra.iter().map(String::as_str));
                 let line = match cli.json(&args) {
                     Ok(v) => json!({ "query": q, "semantic": semantic, "response": v }),
                     Err(e) => json!({ "query": q, "semantic": semantic, "error": e.to_string() }),

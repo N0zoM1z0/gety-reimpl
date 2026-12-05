@@ -1,0 +1,15 @@
+[package]
+name = "gy-catalog"
+description = "Compact columnar document catalog with file types, filters and fast snapshots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gy-core.workspace = true
+gy-matcher.workspace = true
+
+[lints]
+workspace = true

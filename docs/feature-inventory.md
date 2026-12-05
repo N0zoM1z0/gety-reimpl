@@ -7,10 +7,10 @@ unlimited here.
 
 | Area | Feature | Phase | Status | Verified by |
 | --- | --- | --- | --- | --- |
-| **Sources** | Folder connectors: walk, change watching, update strategy (automatic / scheduled) | P1 | not started | — |
-| | NTFS volume connectors: MFT enumeration, USN journal, elevated helper | P1 | not started (port from listary-reimpl) | — |
-| | Filters: hidden/system/temp, file-name and path globs, excluded extensions and groups, excluded folders | P1 | not started | — |
-| | File-type policies (title only / text / deep extraction per type) | P2 | not started | — |
+| **Sources** | Folder connectors: walk, change watching, update strategy (automatic / scheduled) | P1 | walk, sync and watchers done; scheduling in P4 | `gy-fs` tests |
+| | NTFS volume connectors: MFT enumeration, USN journal, elevated helper | P1 | ported (documents + folders only, change events) | `gy-ntfs` tests, mkntfs image |
+| | Filters: hidden/system/temp, file-name and path globs, excluded extensions and groups, excluded folders | P1 | done (built-ins measured) | probe corpus 170/170 |
+| | File-type policies (built-in registry, enabled/ocr/semantic per type) | P1 | registry + policies done; reconcile in P4 | `filetype` tests |
 | | Custom connectors (Deno runtime, wire protocol 0.2.0, permission sandbox, GitHub/npm install, updates) | P6 | not started | — |
 | | First-launch scope wizard | P5 | not started | — |
 | **Extraction** | Plain text with encoding detection, Markdown, HTML → Markdown | P2 | not started | — |
@@ -19,7 +19,7 @@ unlimited here.
 | | HWP | P6 | not started | — |
 | | OCR of images and scanned pages (cross-platform model; platform OCR optional) | P6 | not started | — |
 | | Re-extraction of a document or folder (`doc reindex`) | P4 | not started | — |
-| **Search** | Title matching: case/diacritic folding, prefixes, all-terms rule, pinyin | P1 | not started | oracle (title strategy) |
+| **Search** | Title matching: case/diacritic folding, prefixes, all-terms rule, pinyin | P1 | done | oracle 41/41 (`compare_title.py`) |
 | | Full-text: OR semantics, prefix terms, CJK, identifier splitting, ranking | P2 | not started | oracle (content strategy) |
 | | Snippets (≤ 2) with UTF-16 highlight ranges | P2 | not started | oracle |
 | | Semantic search: chunking, embeddings, vector index | P3 | not started | oracle (semantic strategy), embedding cosine vs reference model |

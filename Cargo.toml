@@ -2,6 +2,13 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/matcher",
+    "crates/catalog",
+    "crates/fs",
+    "crates/ntfs",
+    "crates/service",
+    "crates/search",
+    "crates/cli",
     "oracle",
 ]
 
@@ -14,6 +21,11 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 gy-core = { path = "crates/core" }
+gy-matcher = { path = "crates/matcher" }
+gy-catalog = { path = "crates/catalog" }
+gy-fs = { path = "crates/fs" }
+gy-ntfs = { path = "crates/ntfs" }
+gy-search = { path = "crates/search" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

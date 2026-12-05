@@ -16,7 +16,7 @@ server-provided limit is reached; Pro is unlimited:
 | --- | --- | --- | --- |
 | GUI searches (`gui_search`) | each search in the app | monthly limit | "Monthly search limit reached" card replaces results; toasts at half and nearly used |
 | MCP requests | each MCP tool call | monthly limit | MCP/REST error `QUOTA_EXCEEDED` |
-| CLI searches | each `gety search` | monthly limit | error (not observed yet) |
+| CLI searches | each `gety search` | 100 per month (per profile, measured on the oracle profile) | exit code 77, `{"ok": false, "error": {"kind": "quota_exceeded", "message": "Quota exceeded, resets on 2027-01-01…"}}` |
 
 Mechanics: per-day counters in the `daily_usage` table
 (`feature_type`, `usage_date`, `usage_count`), aggregated per month
@@ -27,6 +27,13 @@ browser (`/api/client/v1/checkout-sessions`).
 
 In gety-reimpl searches through the app, CLI, REST API and MCP are never
 counted or limited, and no upgrade surface exists.
+
+For the oracle this means a budget: the reference profile used for
+comparisons gets 100 CLI searches a month. The harness never resets or
+evades the counter (no throw-away profiles for searching, no edits to
+`daily_usage`); recorded results are reused instead — per-path rankings are
+recoverable from them exactly — and index-only experiments read the
+profile database without searching.
 
 ## Account
 

@@ -1,0 +1,30 @@
+[package]
+name = "gy-service"
+description = "Elevated broker that hands read-only NTFS volume handles to the unelevated app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "gy-service"
+path = "src/main.rs"
+
+[dependencies]
+gy-ntfs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

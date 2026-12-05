@@ -18,15 +18,15 @@ tool. Feature-level status lives in
 
 **Gate:** `scripts/oracle-run.sh` runs end to end without anything appearing on the user's desktop — ✔
 
-## P1 — Catalog and title search
+## P1 — Catalog and title search ✔
 
-- [ ] Port from listary-reimpl: `lr-ntfs` → `gy-ntfs`, `lr-service` → `gy-service`, `lr-matcher` → `gy-matcher`, `lr-index` → `gy-catalog`.
-- [ ] Document table with parent tree, file references as ids, doc types, `hide_from_search`, update times; snapshot + journal.
-- [ ] `gy-fs`: folder walk with the reference's built-in filters, globs and exclusions; watcher trait (Windows first).
-- [ ] File-type policy table (which types are title-only, text, deep).
-- [ ] Title path: folding, prefixes, all-terms rule, ranking; oracle comparison of title-only results (`--match-scope title`).
+- [x] Ported from listary-reimpl: `lr-ntfs` → `gy-ntfs` (MFT entries now carry sequence numbers and `$DATA` sizes; journal records become `Change`s), `lr-service` → `gy-service`, `lr-matcher` → `gy-matcher`, `lr-index` → `gy-catalog`.
+- [x] `gy-catalog`: columnar rows with file references, sizes, FILETIME times, document type and extraction state; built-in type registry with per-type policies; snapshots.
+- [x] `gy-fs`: directory listing with file references (`FileIdBothDirectoryInfo` / inode), folder walk, per-directory sync with rename detection, watchers (`ReadDirectoryChangesW`, inotify, polling elsewhere).
+- [x] Built-in filters measured with a probe corpus and reproduced (hidden/dot names, system, `~$`, word components `cache/cached/log/logs/temp/tmp`, `node_modules`, `venv`, OS folders below the source root only).
+- [x] `gy-search` title path (Listary-lineage keyword scoring, parallel masked scan), scope filters, weighted reciprocal-rank fusion; `gy` developer CLI.
 
-**Gate:** title results and ranks identical to the reference on the oracle corpus.
+**Gate:** title results and ranks identical to the reference on the oracle corpus — ✔ 41/41 queries (`tools/oracle/compare_title.py`, ties as sets); indexed document set identical (101/101 corpus, 170/170 filter probe).
 
 ## P2 — Extraction and full text
 

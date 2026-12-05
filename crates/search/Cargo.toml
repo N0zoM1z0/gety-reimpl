@@ -1,0 +1,16 @@
+[package]
+name = "gy-search"
+description = "Query model, retrieval paths (title, content, semantic) and reciprocal-rank fusion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gy-core.workspace = true
+gy-matcher.workspace = true
+gy-catalog.workspace = true
+
+[lints]
+workspace = true

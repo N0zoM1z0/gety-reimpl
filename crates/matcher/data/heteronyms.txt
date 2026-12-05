@@ -1,0 +1,177 @@
+# Common polyphonic characters and their everyday readings (toneless, ü as v).
+# Format: <char> <reading> [<reading>...]
+# The primary reading of every character comes from pinyin-data; this list
+# only adds readings people actually type for common words, so rare
+# literary readings do not produce surprising matches. Curated for this
+# project; extend it when a common word fails to match.
+阿 a e
+艾 ai yi
+拗 ao niu
+扒 ba pa
+耙 ba pa
+柏 bai bo
+伯 bo bai
+膀 bang pang
+蚌 bang beng
+磅 bang pang
+薄 bao bo
+堡 bao bu pu
+暴 bao pu
+曝 bao pu
+臂 bi bei
+辟 bi pi
+扁 bian pian
+便 bian pian
+屏 ping bing
+剥 bo bao
+泊 bo po
+卜 bu bo
+参 can shen cen
+藏 cang zang
+曾 ceng zeng
+差 cha chai ci
+查 cha zha
+刹 cha sha
+禅 chan shan
+颤 chan zhan
+长 chang zhang
+朝 chao zhao
+嘲 chao zhao
+车 che ju
+称 cheng chen
+乘 cheng sheng
+澄 cheng deng
+匙 chi shi
+重 zhong chong
+仇 chou qiu
+臭 chou xiu
+畜 chu xu
+褚 chu zhu
+传 chuan zhuan
+幢 zhuang chuang
+绰 chuo chao
+伺 si ci
+攒 zan cuan
+撮 cuo zuo
+大 da dai
+单 dan shan chan
+弹 dan tan
+得 de dei
+的 de di
+地 di de
+调 diao tiao
+都 du dou
+度 du duo
+囤 dun tun
+番 fan pan
+繁 fan po
+佛 fo fu
+否 fou pi
+脯 fu pu
+蛤 ha ge
+给 gei ji
+谷 gu yu
+贾 jia gu
+桧 gui hui
+还 hai huan
+行 xing hang
+巷 xiang hang
+和 he huo hu
+吓 xia he
+虹 hong jiang
+会 hui kuai
+奇 qi ji
+缉 ji qi
+系 xi ji
+夹 jia ga
+价 jia jie
+将 jiang qiang
+降 jiang xiang
+角 jiao jue
+脚 jiao jue
+校 xiao jiao
+觉 jue jiao
+解 jie xie
+芥 jie gai
+劲 jin jing
+颈 jing geng
+圈 quan juan
+卡 ka qia
+扛 kang gang
+壳 ke qiao
+括 kuo gua
+腊 la xi
+落 luo la lao
+烙 lao luo
+乐 le yue
+勒 le lei
+了 le liao
+棱 leng ling
+俩 lia liang
+六 liu lu
+弄 nong long
+露 lu lou
+绿 lv lu
+率 lv shuai
+抹 mo ma
+埋 mai man
+脉 mai mo
+蔓 man wan
+没 mei mo
+秘 mi bi
+模 mo mu
+摩 mo ma
+那 na nei
+娜 na nuo
+呢 ne ni
+疟 nve yao
+哦 o e
+迫 po pai
+炮 pao bao
+朴 pu po piao
+栖 qi xi
+蹊 qi xi
+强 qiang jiang
+茄 qie jia
+亲 qin qing
+区 qu ou
+雀 que qiao
+覃 qin tan
+塞 sai se
+色 se shai
+杉 shan sha
+厦 sha xia
+什 shen shi
+省 sheng xing
+盛 sheng cheng
+石 shi dan
+识 shi zhi
+似 si shi
+属 shu zhu
+说 shuo shui
+宿 su xiu
+汤 tang shang
+提 ti di
+拓 tuo ta
+尉 wei yu
+尾 wei yi
+无 wu mo
+削 xiao xue
+血 xue xie
+咽 yan ye
+钥 yao yue
+叶 ye xie
+员 yuan yun
+约 yue yao
+仔 zai zi
+扎 zha za
+轧 ya zha
+粘 zhan nian
+着 zhe zhao zhuo
+种 zhong chong
+著 zhu zhuo zhe
+爪 zhao zhua
+赚 zhuan zuan
+柞 zuo zha
+翟 zhai di
+咯 ge ka lo
