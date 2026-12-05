@@ -112,6 +112,36 @@ ranks.
   the content and highlight ranges relative to the snippet text.
 - Title-only matches carry no snippet when the content does not match.
 
+## Full-text tokenizer and content matching (measured)
+
+The reference's FTS5 index was read back through `fts5vocab` (stub
+tokenizer registered with apsw; terms and per-document sizes only):
+
+- **Tokens:** letter/digit runs (`getusername`, `v2`, `2024` — camelCase
+  is not split), every CJK ideograph, kana, Hangul syllable and CJK
+  punctuation mark on its own (`预`, `デ`, `ー`, `검`, `。`), every other
+  visible character on its own (`#`, `_`, `.`, `(`). Folded to lower case
+  with diacritics removed (`cafe`, `zurich`). Numbers of three or more
+  digits are also indexed reversed behind a `\x01` marker at the same
+  position (`\x014202`), presumably for suffix search; not reproduced yet.
+  `gy-text` reproduces every document's token count (101/101).
+- **Matching:** whitespace-separated words are alternatives; the
+  searchable tokens of one word must all occur (anywhere); single-word
+  stop words are dropped (`the`, `at`, `with` — `this` is kept although the
+  stop list compiled into the binary contains it); only the last token of
+  the query is a prefix (`we` does not match `were`, `budg` matches
+  `budget`). All 41 recorded queries reproduce the reference's matching
+  document sets.
+- **Ranking:** FTS5 BM25 (k1 1.2, b 0.75, FTS5's clamped idf) with the
+  document length in tokens reproduces every single-term content ranking
+  and 25 of 33 multi-term ones (99.2 % of pairwise orders); the rest
+  differs slightly in how terms are weighted against each other
+  (the reference also registers `bm25_v2` and `min_interval_rank`
+  auxiliary functions; a proximity bonus did not explain the remainder).
+- **Snippets:** one or two per result, word-aligned windows of at most
+  ~160 UTF-16 units around the best cluster of matches, Markdown heading
+  markers removed.
+
 ## Open questions (next oracle rounds)
 
 - Content ranking inside the content path: which of `bm25`, `bm25_v2`,

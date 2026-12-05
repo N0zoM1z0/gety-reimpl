@@ -7,6 +7,7 @@ members = [
     "crates/fs",
     "crates/ntfs",
     "crates/service",
+    "crates/text",
     "crates/search",
     "crates/cli",
     "oracle",
@@ -26,6 +27,7 @@ gy-catalog = { path = "crates/catalog" }
 gy-fs = { path = "crates/fs" }
 gy-ntfs = { path = "crates/ntfs" }
 gy-search = { path = "crates/search" }
+gy-text = { path = "crates/text" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

@@ -79,6 +79,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gy-text"
+version = "0.1.0"
+dependencies = [
+ "unicode-normalization",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
