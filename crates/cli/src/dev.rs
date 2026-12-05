@@ -69,7 +69,12 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             for h in hits.iter().take(limit) {
                 println!("{:>7}  {}", h.score, cat.path(h.id));
             }
-            eprintln!("{} matches in {elapsed:.2?}", hits.len());
+            // The host keeps the best 1000.
+            let t = Instant::now();
+            let top = title::search_top(&cat, query, &Scope::all(), threads(), 1000);
+            let top_elapsed = t.elapsed();
+            assert!(top.iter().zip(&hits).all(|(a, b)| a == b), "top-k differs from the full ranking");
+            eprintln!("{} matches in {elapsed:.2?} (best {} in {top_elapsed:.2?})", hits.len(), top.len());
         }
         "batch-title" => {
             let pos = positional(rest);

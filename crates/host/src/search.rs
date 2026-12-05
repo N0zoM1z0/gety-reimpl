@@ -206,7 +206,7 @@ impl Engine {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
         let titles: Vec<u64> = if want("title") {
             let mut hits: Vec<(u64, i32, u64)> =
-                title::search(&cat, &p.query, &scope, threads).into_iter().take(PATH_LIMIT).map(|h| (h.id as u64, h.score, cat.mtime(h.id))).collect();
+                title::search_top(&cat, &p.query, &scope, threads, PATH_LIMIT).into_iter().map(|h| (h.id as u64, h.score, cat.mtime(h.id))).collect();
             if cscope.include {
                 hits.extend(self.custom_titles(&p.query, &cscope.connectors, &scope.extensions, scope.updated));
                 hits.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));

@@ -22,9 +22,14 @@ pub struct TitleHit {
     pub score: i32,
 }
 
-/// Ranked title matches of `query` among in-scope documents (all of them;
-/// callers cut the list).
+/// Ranked title matches of `query` among in-scope documents (all of them).
 pub fn search(cat: &Catalog, query: &str, scope: &Scope, threads: usize) -> Vec<TitleHit> {
+    search_top(cat, query, scope, threads, usize::MAX)
+}
+
+/// The best `limit` of [`search`]'s matches, in the same order: a short
+/// query can match most of a large catalog, and only the best are kept.
+pub fn search_top(cat: &Catalog, query: &str, scope: &Scope, threads: usize, limit: usize) -> Vec<TitleHit> {
     let matcher = Matcher::new(query, MatcherKind::Keyword);
     if matcher.is_empty() || query.trim().is_empty() {
         return Vec::new();
@@ -32,7 +37,7 @@ pub fn search(cat: &Catalog, query: &str, scope: &Scope, threads: usize) -> Vec<
     let n = cat.slots();
     let threads = threads.clamp(1, 64).min(n / 4096 + 1);
     let chunk = n.div_ceil(threads.max(1)).max(1);
-    let mut hits: Vec<TitleHit> = std::thread::scope(|s| {
+    let mut hits: Vec<(i32, u64, EntryId)> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|t| {
                 let matcher = &matcher;
@@ -50,7 +55,7 @@ pub fn search(cat: &Catalog, query: &str, scope: &Scope, threads: usize) -> Vec<
                             continue;
                         }
                         if let Some(score) = matcher.score(cat.name(id)) {
-                            out.push(TitleHit { id, score });
+                            out.push((score, cat.mtime(id), id));
                         }
                     }
                     out
@@ -59,8 +64,15 @@ pub fn search(cat: &Catalog, query: &str, scope: &Scope, threads: usize) -> Vec<
             .collect();
         workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
     });
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| cat.mtime(b.id).cmp(&cat.mtime(a.id))).then(a.id.cmp(&b.id)));
-    hits
+    // Score, then the more recently modified, then the older row (ids are
+    // unique: a total order).
+    let order = |a: &(i32, u64, EntryId), b: &(i32, u64, EntryId)| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2));
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit, order);
+        hits.truncate(limit);
+    }
+    hits.sort_unstable_by(order);
+    hits.into_iter().map(|(score, _, id)| TitleHit { id, score }).collect()
 }
 
 /// Highlight ranges (UTF-8 byte ranges) of the query in a title: the
@@ -123,6 +135,10 @@ mod tests {
         assert_eq!(search(&c, "GAL", &Scope::all(), 1).len(), 4);
         assert!(search(&c, "galaxy telescope", &Scope::all(), 1).iter().all(|h| c.name(h.id).contains("telescope")));
         assert!(search(&c, "   ", &Scope::all(), 1).is_empty());
+        // The best few, in the same order (ties by date included).
+        for k in 0..=5 {
+            assert_eq!(search_top(&c, "galaxy", &Scope::all(), 2, k), hits[..k.min(hits.len())], "k {k}");
+        }
     }
 
     #[test]
