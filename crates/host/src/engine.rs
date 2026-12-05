@@ -68,7 +68,7 @@ pub struct Parts {
 
 pub struct Engine {
     /// Weak handle to ourselves for background threads.
-    me: std::sync::Weak<Engine>,
+    pub(crate) me: std::sync::Weak<Engine>,
     pub paths: Paths,
     pub settings: Settings,
     pub keys: KeyStore,
@@ -94,6 +94,8 @@ pub struct Engine {
     /// Address the REST/MCP server actually listens on.
     pub api_url: Mutex<Option<String>>,
     watchers: Mutex<Vec<gy_fs::watch::Watcher>>,
+    /// Volume sources kept current from their change journal.
+    pub(crate) journaled: Mutex<HashSet<String>>,
 }
 
 impl Engine {
@@ -132,6 +134,7 @@ impl Engine {
             errors: Mutex::new(Vec::new()),
             api_url: Mutex::new(None),
             watchers: Mutex::new(Vec::new()),
+            journaled: Mutex::new(HashSet::new()),
         });
         Ok(e)
     }
@@ -154,7 +157,7 @@ impl Engine {
         self.errors.lock().unwrap().clone()
     }
 
-    fn error(&self, key: &str, msg: String) {
+    pub(crate) fn error(&self, key: &str, msg: String) {
         let mut e = self.errors.lock().unwrap();
         e.retain(|(k, _)| k != key);
         e.push((key.to_string(), msg));
@@ -198,7 +201,8 @@ impl Engine {
         }
         self.apply(&changes);
         for s in sources.iter().filter(|s| s.enabled && s.kind != "custom") {
-            if self.source_root(s).is_none() {
+            // Volume sources resume from their journal inside `walk_source`.
+            if s.kind == "ntfs" || self.source_root(s).is_none() {
                 self.walk_source(s);
             } else {
                 self.resync_source(s);
@@ -224,6 +228,17 @@ impl Engine {
     }
 
     fn walk_source(&self, s: &SourceConfig) {
+        #[cfg(windows)]
+        if s.kind == "ntfs" {
+            if self.journaled.lock().unwrap().contains(&s.id) || self.build_volume(s) {
+                return;
+            }
+            // No volume access: index the drive like a folder.
+            if self.source_root(s).is_some() {
+                self.resync_source(s);
+                return;
+            }
+        }
         let filter = Filter::new(self.settings.filter_settings());
         let t = Instant::now();
         let mut cat = self.catalog.write().unwrap();
@@ -335,9 +350,11 @@ impl Engine {
         }
         let n = sources.iter().filter_map(|s| s.id.rsplit('_').next()?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
         let leaf = Path::new(&canon).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| canon.clone());
+        // A drive root becomes a volume source (MFT + change journal).
+        let volume = cfg!(windows) && canon.len() <= 3 && canon.as_bytes().get(1) == Some(&b':');
         let s = SourceConfig {
-            id: format!("folder_{n}"),
-            kind: "folder".into(),
+            id: format!("{}_{n}", if volume { "ntfs" } else { "folder" }),
+            kind: if volume { "ntfs" } else { "folder" }.into(),
             name: name.map(str::to_string).unwrap_or(leaf),
             path: canon,
             enabled: true,
@@ -430,14 +447,16 @@ impl Engine {
     }
 
     pub fn start_watchers(self: &Arc<Self>) {
-        for s in self.sources().iter().filter(|s| s.enabled && s.kind == "folder") {
+        let journaled = self.journaled.lock().unwrap().clone();
+        for s in self.sources().iter().filter(|s| s.enabled && s.kind != "custom" && !journaled.contains(&s.id)) {
             self.start_watcher(s);
         }
     }
 
     fn restart_watchers(&self) {
         self.watchers.lock().unwrap().clear();
-        for s in self.sources().iter().filter(|s| s.enabled && s.kind == "folder") {
+        let journaled = self.journaled.lock().unwrap().clone();
+        for s in self.sources().iter().filter(|s| s.enabled && s.kind != "custom" && !journaled.contains(&s.id)) {
             self.start_watcher(s);
         }
     }

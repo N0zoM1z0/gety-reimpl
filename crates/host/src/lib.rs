@@ -19,6 +19,8 @@ pub mod http;
 pub mod ipc;
 pub mod keys;
 pub mod mcp;
+#[cfg(windows)]
+pub mod ntfs;
 pub mod paths;
 pub mod plug;
 pub mod rpc;
