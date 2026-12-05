@@ -1,10 +1,11 @@
 //! Change watchers: report which directories below a root changed.
 //!
 //! Watchers do not interpret events; they hand batches of directory paths
-//! to the host, which re-synchronises each with [`crate::sync_path`]. A
+//! to the host, which re-synchronises each with [`crate::sync_path`] (one
+//! level: a directory's own entries, and new subdirectories whole). A
 //! burst of events is coalesced for [`DEBOUNCE`] before a batch is sent.
 //! When the platform drops events (buffer overflow, queue overflow) the
-//! root itself is reported, which makes the host re-walk the source.
+//! batch is a [`Batch::rescan`], which makes the host re-walk the source.
 //!
 //! * Windows: one thread per root blocked in `ReadDirectoryChangesW`
 //!   (recursive), cancelled with `CancelIoEx` on drop.
@@ -29,6 +30,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(300);
 pub struct Batch {
     pub root: PathBuf,
     pub dirs: Vec<PathBuf>,
+    /// Events were lost (or there is no native watcher): every directory
+    /// below the root may have changed, not just `dirs`.
+    pub rescan: bool,
 }
 
 /// Watches one root until dropped.
@@ -79,24 +83,34 @@ impl Drop for Watcher {
 struct Coalescer {
     root: PathBuf,
     dirs: BTreeSet<PathBuf>,
+    rescan: bool,
     tx: Sender<Batch>,
 }
 
 impl Coalescer {
+    fn new(root: PathBuf, tx: Sender<Batch>) -> Coalescer {
+        Coalescer { root, dirs: BTreeSet::new(), rescan: false, tx }
+    }
+
     fn add(&mut self, dir: PathBuf) {
         self.dirs.insert(dir);
     }
 
+    /// Events were dropped: the next batch asks for a full re-walk.
+    fn lost(&mut self) {
+        self.rescan = true;
+    }
+
     fn flush(&mut self) -> bool {
-        if self.dirs.is_empty() {
+        if self.dirs.is_empty() && !self.rescan {
             return true;
         }
-        let mut dirs: Vec<PathBuf> = std::mem::take(&mut self.dirs).into_iter().collect();
-        // A root rescan subsumes everything else.
-        if dirs.contains(&self.root) {
-            dirs = vec![self.root.clone()];
-        }
-        self.tx.send(Batch { root: self.root.clone(), dirs }).is_ok()
+        let dirs: Vec<PathBuf> = std::mem::take(&mut self.dirs).into_iter().collect();
+        // A re-walk subsumes the directories (each is synced one level
+        // deep, so the root does not stand for the ones below it).
+        let rescan = std::mem::take(&mut self.rescan);
+        let dirs = if rescan { Vec::new() } else { dirs };
+        self.tx.send(Batch { root: self.root.clone(), dirs, rescan }).is_ok()
     }
 }
 
@@ -124,7 +138,7 @@ mod imp {
         // in `Drop` reaches them; `Drop` joins the thread before closing it.
         let raw = dir.as_raw_handle() as usize;
         let stop = Arc::new(AtomicBool::new(false));
-        let pending = Arc::new(Mutex::new(Coalescer { root: root.clone(), dirs: BTreeSet::new(), tx }));
+        let pending = Arc::new(Mutex::new(Coalescer::new(root.clone(), tx)));
         // Flusher: delivers a batch once events stop arriving for DEBOUNCE.
         let last = Arc::new(Mutex::new(std::time::Instant::now()));
         {
@@ -166,7 +180,7 @@ mod imp {
                 let mut p = pending.lock().unwrap();
                 if returned == 0 {
                     // Overflow: events were lost.
-                    p.add(root.clone());
+                    p.lost();
                 } else {
                     // SAFETY: reinterpreting our own buffer as bytes.
                     let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), returned as usize) };
@@ -265,7 +279,7 @@ mod imp {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = std::thread::Builder::new().name("gy-fs-watch".into()).spawn(move || {
-            let mut co = Coalescer { root: root.clone(), dirs: BTreeSet::new(), tx };
+            let mut co = Coalescer::new(root.clone(), tx);
             let mut buf = vec![0u8; 64 << 10];
             let mut quiet_since: Option<std::time::Instant> = None;
             while !stop2.load(Ordering::SeqCst) {
@@ -285,7 +299,7 @@ mod imp {
                             let name_bytes = &buf[off + 16..(off + 16 + len).min(n)];
                             let name = String::from_utf8_lossy(name_bytes.split(|&b| b == 0).next().unwrap_or(&[])).into_owned();
                             if mask & libc::IN_Q_OVERFLOW != 0 {
-                                co.add(root.clone());
+                                co.lost();
                             } else if let Some(dir) = ino.wds.get(&wd).cloned() {
                                 co.add(dir.clone());
                                 if mask & libc::IN_ISDIR != 0 && mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
@@ -329,7 +343,7 @@ mod imp {
                 waited += Duration::from_millis(200);
                 if waited >= POLL_INTERVAL {
                     waited = Duration::ZERO;
-                    if tx.send(Batch { root: root.clone(), dirs: vec![root.clone()] }).is_err() {
+                    if tx.send(Batch { root: root.clone(), dirs: Vec::new(), rescan: true }).is_err() {
                         return;
                     }
                 }
@@ -354,7 +368,36 @@ mod tests {
         let batch = rx.recv_timeout(Duration::from_secs(10)).expect("a batch");
         assert_eq!(batch.root, dir);
         assert!(batch.dirs.iter().any(|d| d.ends_with("sub")), "{batch:?}");
+        // Changes in the root and below it in one burst: both reported.
+        std::fs::write(dir.join("top.md"), b"x").unwrap();
+        std::fs::write(dir.join("sub/deeper.md"), b"x").unwrap();
+        let mut seen = BTreeSet::new();
+        while let Ok(b) = rx.recv_timeout(Duration::from_secs(3)) {
+            assert!(!b.rescan, "{b:?}");
+            seen.extend(b.dirs);
+            if seen.contains(&dir) && seen.contains(&dir.join("sub")) {
+                break;
+            }
+        }
+        assert!(seen.contains(&dir) && seen.contains(&dir.join("sub")), "{seen:?}");
         drop(w);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lost_events_ask_for_a_rescan() {
+        let (tx, rx) = channel();
+        let mut co = Coalescer::new(PathBuf::from("/r"), tx);
+        co.add(PathBuf::from("/r/a"));
+        co.lost();
+        assert!(co.flush());
+        assert_eq!(rx.recv().unwrap(), Batch { root: PathBuf::from("/r"), dirs: Vec::new(), rescan: true });
+        co.add(PathBuf::from("/r"));
+        co.add(PathBuf::from("/r/a"));
+        assert!(co.flush());
+        assert_eq!(rx.recv().unwrap(), Batch { root: PathBuf::from("/r"), dirs: vec![PathBuf::from("/r"), PathBuf::from("/r/a")], rescan: false });
+        // Nothing pending: nothing sent.
+        assert!(co.flush());
+        assert!(rx.try_recv().is_err());
     }
 }

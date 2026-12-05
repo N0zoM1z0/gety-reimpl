@@ -352,7 +352,9 @@ impl Engine {
             if s.kind == "ntfs" || self.source_root(s).is_none() {
                 self.walk_source(s);
             } else {
+                let t = Instant::now();
                 self.resync_source(s);
+                log(&format!("re-synced {} ({}) in {:.1?}", s.name, s.path, t.elapsed()));
             }
         }
         // Text that should exist but does not (crash before a commit, an
@@ -490,17 +492,32 @@ impl Engine {
     pub fn resync_source(&self, s: &SourceConfig) {
         let Some(root) = self.source_root(s) else { return };
         let filter = self.filter_for(&s.path);
-        let dirs: Vec<(EntryId, PathBuf)> = {
+        // Children of every directory from one pass over the table (the
+        // table alone finds a directory's children by scanning all rows).
+        let (dirs, mut index) = {
             let cat = self.catalog.read().unwrap();
-            cat.live_ids().filter(|&d| cat.is_dir(d) && cat.is_within(d, root)).map(|d| (d, PathBuf::from(cat.path(d)))).collect()
+            let dirs: Vec<(EntryId, PathBuf)> = cat.live_ids().filter(|&d| cat.is_dir(d) && cat.is_within(d, root)).map(|d| (d, PathBuf::from(cat.path(d)))).collect();
+            (dirs, cat.child_index())
         };
         for (d, p) in dirs {
             let changes = {
                 let mut cat = self.catalog.write().unwrap();
-                if !cat.is_live(d) {
+                // Gone, or its slot reused by another row since the list was
+                // made (syncing that row at the old path would remove it).
+                if !cat.is_live(d) || !cat.is_dir(d) || Path::new(&cat.path(d)) != p {
                     continue;
                 }
-                gy_fs::sync_dir(&mut cat, d, &p, &filter)
+                if cat.tree_epoch() != index.epoch() {
+                    // Changed by another thread (a watcher) meanwhile.
+                    index = cat.child_index();
+                }
+                let existing: Vec<EntryId> = index.children(d).iter().copied().filter(|&c| cat.parent(c) == d && cat.is_live(c)).collect();
+                let changes = gy_fs::sync_dir_with(&mut cat, d, &p, &filter, existing);
+                // Syncing `d` changes only its own subtree, whose new
+                // directories are walked whole: the index still holds the
+                // children of the directories left.
+                index.set_epoch(cat.tree_epoch());
+                changes
             };
             self.apply(&changes);
         }
@@ -709,6 +726,13 @@ impl Engine {
                     .spawn(move || {
                         while let Ok(batch) = rx.recv() {
                             let Some(e) = weak.upgrade() else { return };
+                            if batch.rescan {
+                                // Events were lost: re-walk the whole source.
+                                if let Some(s) = e.sources().into_iter().find(|s| s.path == path) {
+                                    e.resync_source(&s);
+                                }
+                                continue;
+                            }
                             let filter = e.filter_for(&path);
                             for dir in batch.dirs {
                                 let changes = {

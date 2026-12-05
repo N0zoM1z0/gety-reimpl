@@ -153,6 +153,40 @@ pub struct Catalog {
     pub(crate) dead_name_bytes: usize,
     /// Bit set of enabled [`FileType`]s (bit = type value).
     pub(crate) enabled: u32,
+    /// Bumped by every change to the tree (rows added, removed, renamed or
+    /// moved); not persisted.
+    pub(crate) tree_epoch: u64,
+}
+
+/// Children of every directory at one moment ([`Catalog::child_index`]):
+/// the table looks children up by scanning its parent column, so bulk
+/// work over many directories reads them from here instead.
+pub struct ChildIndex {
+    start: Vec<u32>,
+    ids: Vec<EntryId>,
+    epoch: u64,
+}
+
+impl ChildIndex {
+    /// Live children of `dir` when the index was built.
+    pub fn children(&self, dir: EntryId) -> &[EntryId] {
+        let d = dir as usize;
+        match (self.start.get(d), self.start.get(d + 1)) {
+            (Some(&a), Some(&b)) => &self.ids[a as usize..b as usize],
+            _ => &[],
+        }
+    }
+
+    /// The catalog's [`Catalog::tree_epoch`] the index matches.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Declare the index current again after tree changes known not to
+    /// touch the children of the directories still to be read.
+    pub fn set_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch;
+    }
 }
 
 impl Default for Catalog {
@@ -172,6 +206,7 @@ impl Default for Catalog {
             names: Vec::new(),
             free: Vec::new(),
             dead_name_bytes: 0,
+            tree_epoch: 0,
             enabled: Policies::default().enabled_mask(),
         }
     }
@@ -251,6 +286,7 @@ impl Catalog {
     }
 
     fn insert(&mut self, parent: EntryId, name: &str, meta: Meta, extra: u16) -> EntryId {
+        self.tree_epoch += 1;
         let name = truncate_name(name);
         let off = self.names.len() as u32;
         self.names.extend_from_slice(name.as_bytes());
@@ -299,6 +335,7 @@ impl Catalog {
         if self.flags[i] & flag::DELETED != 0 {
             return;
         }
+        self.tree_epoch += 1;
         self.dead_name_bytes += self.name_len[i] as usize;
         self.flags[i] = flag::DELETED;
         self.mask[i] = 0;
@@ -324,6 +361,7 @@ impl Catalog {
     /// Rename and/or move a row. Returns true when its document status
     /// changed (the caller then extracts or drops its content).
     pub fn rename(&mut self, id: EntryId, new_parent: EntryId, new_name: &str) -> bool {
+        self.tree_epoch += 1;
         let i = id as usize;
         let new_name = truncate_name(new_name);
         let mut changed = false;
@@ -350,7 +388,39 @@ impl Catalog {
 
     /// Re-parent a row without touching its name.
     pub fn set_parent(&mut self, id: EntryId, parent: EntryId) {
+        self.tree_epoch += 1;
         self.parent[id as usize] = parent;
+    }
+
+    /// A counter bumped by every change to the tree (see [`ChildIndex`]).
+    pub fn tree_epoch(&self) -> u64 {
+        self.tree_epoch
+    }
+
+    /// The children of every directory, built in one pass (counting
+    /// sort over the parent column; ids ascending, as
+    /// [`children`](Self::children) lists them).
+    pub fn child_index(&self) -> ChildIndex {
+        let n = self.slots();
+        let mut start = vec![0u32; n + 2];
+        for (i, &p) in self.parent.iter().enumerate() {
+            if p != NO_PARENT && (p as usize) < n && self.flags[i] & flag::DELETED == 0 {
+                start[p as usize + 2] += 1;
+            }
+        }
+        for d in 2..start.len() {
+            start[d] += start[d - 1];
+        }
+        let mut ids = vec![0 as EntryId; start[n + 1] as usize];
+        for (i, &p) in self.parent.iter().enumerate() {
+            if p != NO_PARENT && (p as usize) < n && self.flags[i] & flag::DELETED == 0 {
+                let at = &mut start[p as usize + 1];
+                ids[*at as usize] = i as EntryId;
+                *at += 1;
+            }
+        }
+        start.pop();
+        ChildIndex { start, ids, epoch: self.tree_epoch }
     }
 
     /// Update metadata. Returns true when the content may have changed
@@ -720,6 +790,25 @@ mod tests {
         assert!(again == users || again == file, "freed slot is reused");
         t.compact_names();
         assert_eq!(t.name(again), "Again");
+    }
+
+    #[test]
+    fn child_index_matches_children() {
+        let (mut t, root, users, file) = sample();
+        let extra = t.push(users, "extra.md", Meta::file(1, 2, 3));
+        let e0 = t.tree_epoch();
+        let ix = t.child_index();
+        assert_eq!(ix.epoch(), e0);
+        for d in [root, users, file, extra] {
+            assert_eq!(ix.children(d), t.children(d).as_slice(), "dir {d}");
+        }
+        assert!(ix.children(999).is_empty());
+        // Tree changes move the epoch on; metadata changes do not.
+        t.set_meta(file, Meta::file(9, 9, 9));
+        assert_eq!(t.tree_epoch(), e0);
+        t.remove(extra);
+        assert_ne!(t.tree_epoch(), e0);
+        assert_eq!(t.child_index().children(users), t.children(users).as_slice());
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! gy dev title <catalog> <query> [-n N]             title search, human-readable
 //! gy dev batch-title <catalog> <queries.txt> [-n N] title search, one JSON line per query
 //! gy dev stats <catalog>                            row counts and memory
+//! gy dev resync <catalog> [--scan]                  time a re-sync of every directory with the disk
+//!                                                   (--scan: children found by scanning the table)
 //! gy dev ntfs-check <X:> [--compare DIR] [--journal-test] [--show]
 //!                                                   live check of an NTFS volume (Windows, elevated)
 //! ```
@@ -91,6 +93,32 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     .collect();
                 writeln!(out, "{}", json!({"query": q, "total": hits.len(), "results": results}))?;
             }
+        }
+        "resync" => {
+            let pos = positional(rest);
+            let mut cat = Catalog::load(std::path::Path::new(pos.first().ok_or("usage: gy dev resync <catalog> [--scan]")?))?;
+            let scan = rest.iter().any(|a| a == "--scan");
+            let filter = Filter::new(FilterSettings::default());
+            let t = Instant::now();
+            let dirs: Vec<(gy_catalog::EntryId, PathBuf)> = cat.live_ids().filter(|&d| cat.is_dir(d)).map(|d| (d, PathBuf::from(cat.path(d)))).collect();
+            let mut index = cat.child_index();
+            let mut changes = 0;
+            for (d, p) in &dirs {
+                if !cat.is_live(*d) || std::path::Path::new(&cat.path(*d)) != p {
+                    continue;
+                }
+                let root = cat.root_of(*d);
+                let f = filter.for_root(cat.name(root));
+                changes += if scan {
+                    gy_fs::sync_dir(&mut cat, *d, p, &f).len()
+                } else {
+                    let existing: Vec<_> = index.children(*d).iter().copied().filter(|&c| cat.parent(c) == *d && cat.is_live(c)).collect();
+                    let n = gy_fs::sync_dir_with(&mut cat, *d, p, &f, existing).len();
+                    index.set_epoch(cat.tree_epoch());
+                    n
+                };
+            }
+            eprintln!("{} directories, {} rows, {changes} changes in {:.1?}", dirs.len(), cat.len(), t.elapsed());
         }
         "stats" => {
             let pos = positional(rest);

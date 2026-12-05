@@ -147,6 +147,7 @@ impl Catalog {
             free: get(&mut r, &mut sum, free)?,
             dead_name_bytes: dead,
             enabled,
+            tree_epoch: 0,
         };
         let mut tail = [0u8; 8];
         r.read_exact(&mut tail)?;

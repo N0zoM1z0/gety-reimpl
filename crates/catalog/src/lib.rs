@@ -17,4 +17,4 @@ pub mod table;
 
 pub use filetype::{FileType, Policies, TypePolicy};
 pub use filter::{Filter, FilterSettings, glob_match, word_components};
-pub use table::{Catalog, Change, DocState, EntryId, Meta, NO_PARENT, SEP, flag};
+pub use table::{Catalog, Change, ChildIndex, DocState, EntryId, Meta, NO_PARENT, SEP, flag};

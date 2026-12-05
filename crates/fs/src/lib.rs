@@ -112,11 +112,22 @@ fn walk_into(cat: &mut Catalog, dir: EntryId, path: PathBuf, filter: &Filter, st
     }
 }
 
+/// Directories with more children than this match names through a map.
+const SMALL_DIR: usize = 32;
+
 /// Bring the children of directory row `dir` (at `path`) in line with the
 /// disk. `filter` should be the source's [`Filter::for_root`] view. New subdirectories are walked completely; vanished ones are
 /// removed with their subtree. A file whose reference reappears under a
 /// new name in the same directory is reported as renamed.
 pub fn sync_dir(cat: &mut Catalog, dir: EntryId, path: &Path, filter: &Filter) -> Vec<Change> {
+    let existing = cat.children(dir);
+    sync_dir_with(cat, dir, path, filter, existing)
+}
+
+/// [`sync_dir`] with the live children of `dir` already known (from a
+/// [`gy_catalog::ChildIndex`] when many directories are synced: the
+/// table finds children by scanning every row).
+pub fn sync_dir_with(cat: &mut Catalog, dir: EntryId, path: &Path, filter: &Filter, existing: Vec<EntryId>) -> Vec<Change> {
     let mut changes = Vec::new();
     let disk = match read_dir(path) {
         Ok(d) => d,
@@ -137,11 +148,25 @@ pub fn sync_dir(cat: &mut Catalog, dir: EntryId, path: &Path, filter: &Filter) -
             !filter.excludes(&p.to_string_lossy(), &e.name, e.meta.attrs, e.is_dir()) && (e.is_dir() || cat.wants_file(&e.name))
         })
         .collect();
-    let existing = cat.children(dir);
     let mut matched = vec![false; existing.len()];
     let mut fresh = Vec::new();
+    // Large directories look existing children up by lower-cased name
+    // (comparing every entry with every child is quadratic); `eq_name`
+    // implies equal lower-cased names, and the first match in row order
+    // wins either way.
+    let by_lower: Option<std::collections::HashMap<String, Vec<usize>>> = (existing.len() > SMALL_DIR).then(|| {
+        let mut m: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::with_capacity(existing.len());
+        for (i, &id) in existing.iter().enumerate() {
+            m.entry(cat.name(id).to_lowercase()).or_default().push(i);
+        }
+        m
+    });
     for e in &wanted {
-        let by_name = existing.iter().position(|&id| eq_name(cat.name(id), &e.name) && cat.is_dir(id) == e.is_dir());
+        let same = |i: usize| eq_name(cat.name(existing[i]), &e.name) && cat.is_dir(existing[i]) == e.is_dir();
+        let by_name = match &by_lower {
+            Some(m) => m.get(&e.name.to_lowercase()).and_then(|c| c.iter().copied().find(|&i| same(i))),
+            None => (0..existing.len()).find(|&i| same(i)),
+        };
         match by_name {
             Some(i) => {
                 matched[i] = true;
@@ -153,14 +178,26 @@ pub fn sync_dir(cat: &mut Catalog, dir: EntryId, path: &Path, filter: &Filter) -
             None => fresh.push(e),
         }
     }
+    // Unmatched children by file reference, for renames.
+    let by_ref: std::collections::HashMap<u64, Vec<usize>> = if fresh.is_empty() {
+        Default::default()
+    } else {
+        let mut m: std::collections::HashMap<u64, Vec<usize>> = Default::default();
+        for (i, &id) in existing.iter().enumerate() {
+            if !matched[i] && cat.file_ref(id).0 != 0 {
+                m.entry(cat.file_ref(id).0).or_default().push(i);
+            }
+        }
+        m
+    };
     for e in fresh {
         // Same file reference under an unmatched old name: a rename in place.
         // (Same kind only: Unix reuses inodes of deleted files at once.)
-        let renamed = existing
-            .iter()
-            .enumerate()
-            .find(|&(i, &id)| !matched[i] && e.meta.fref != 0 && cat.file_ref(id).0 == e.meta.fref && cat.is_dir(id) == e.is_dir())
-            .map(|(i, &id)| (i, id));
+        let renamed = by_ref
+            .get(&e.meta.fref)
+            .filter(|_| e.meta.fref != 0)
+            .and_then(|c| c.iter().copied().find(|&i| !matched[i] && cat.is_dir(existing[i]) == e.is_dir()))
+            .map(|i| (i, existing[i]));
         if let Some((i, id)) = renamed {
             matched[i] = true;
             let doc_changed = cat.rename(id, dir, &e.name);
