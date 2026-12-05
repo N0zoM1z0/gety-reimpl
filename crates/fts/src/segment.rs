@@ -161,10 +161,10 @@ impl SegmentWriter {
     }
 
     /// Append the next document (local ids are assigned in call order).
-    pub fn add_doc(&mut self, key: u64, dl: u32, text: &str, format: u8) -> io::Result<()> {
+    pub fn add_doc(&mut self, key: u64, dl: u32, text: &str, format: u8, pages: &[u32]) -> io::Result<()> {
         debug_assert!(self.store_done.is_none());
         self.note_doc(key, dl);
-        self.store.add(&mut self.out, text, format)
+        self.store.add(&mut self.out, text, format, pages)
     }
 
     /// Append a compressed document block copied from another segment.
@@ -428,7 +428,8 @@ impl Segment {
         PostingsIter::new(&p[a..b], info.df)
     }
 
-    pub fn doc(&self, doc: u32) -> io::Result<(u8, String)> {
+    /// Format byte, page starts and text of local document `doc`.
+    pub fn doc(&self, doc: u32) -> io::Result<(u8, Vec<u32>, String)> {
         if doc >= self.n_docs {
             return Err(corrupt("document out of range"));
         }
@@ -482,7 +483,13 @@ mod tests {
         let big = "word ".repeat(30_000);
         for i in 0..50u64 {
             let text = if i == 7 { big.clone() } else { format!("doc {i} text") };
-            w.add_doc(100 + i, i as u32, &text, (i % 2) as u8).unwrap();
+            // Paged: the big document (a block of its own) and a small one.
+            let pages: &[u32] = match i {
+                7 => &[0, 60_000, 120_000],
+                9 => &[0, 4],
+                _ => &[],
+            };
+            w.add_doc(100 + i, i as u32, &text, (i % 2) as u8, pages).unwrap();
         }
         w.add_term(b"doc", (0..50).map(|d| (d, 1))).unwrap();
         w.add_term(b"empty", std::iter::empty()).unwrap();
@@ -492,10 +499,24 @@ mod tests {
         assert_eq!((s.n_docs, s.n_terms, s.file_len), (50, 2, len));
         assert_eq!(s.total_tokens, (0..50).sum::<u64>());
         assert_eq!((s.key(49), s.dl(49)), (149, 49));
-        assert_eq!(s.doc(3).unwrap(), (1, "doc 3 text".to_string()));
-        assert_eq!(s.doc(7).unwrap().1.len(), big.len());
-        assert_eq!(s.doc(49).unwrap(), (1, "doc 49 text".to_string()));
+        assert_eq!(s.doc(3).unwrap(), (1, vec![], "doc 3 text".to_string()));
+        assert_eq!(s.doc(7).unwrap().2.len(), big.len());
+        assert_eq!(s.doc(7).unwrap().1, [0, 60_000, 120_000]);
+        assert_eq!(s.doc(9).unwrap(), (1, vec![0, 4], "doc 9 text".to_string()));
+        assert_eq!(s.doc(49).unwrap(), (1, vec![], "doc 49 text".to_string()));
         assert!(s.doc(50).is_err());
+        // Prefix reads skip the page table, whether the block is decoded
+        // whole or only as far as the prefixes reach.
+        for max in [6, 100] {
+            let st = s.store();
+            let mut got = Vec::new();
+            for d in [7u32, 9] {
+                st.with_doc_prefixes(st.block_of(d), &[d], max, &mut |_, f, p, t, cut| got.push((f, p.to_vec(), t.to_string(), cut))).unwrap();
+            }
+            let big_prefix = &big[..max];
+            assert_eq!(got[0], (1, vec![0, 60_000, 120_000], big_prefix.to_string(), true), "max {max}");
+            assert_eq!(got[1], (1, vec![0, 4], "doc 9 text"[..max.min(10)].to_string(), max < 10), "max {max}");
+        }
         let info = s.dict().get(b"text").unwrap();
         assert_eq!(s.postings(info).collect::<Vec<_>>(), [(3, 2), (49, 1)]);
         assert!(s.dict().get(b"empty").is_none());
@@ -517,7 +538,7 @@ mod tests {
         let mut w = SegmentWriter::create(&path, 3).unwrap();
         let n = 5000u32;
         for i in 0..n {
-            w.add_doc(i as u64, 3, "x", 0).unwrap();
+            w.add_doc(i as u64, 3, "x", 0, &[]).unwrap();
         }
         w.add_term(b"aa", (0..n).map(|d| (d, 1))).unwrap();
         w.add_term(b"ab", (0..n).step_by(2).map(|d| (d, 2))).unwrap();

@@ -89,6 +89,8 @@ pub struct MemSegment {
     keys: Vec<u64>,
     lens: Vec<u32>,
     texts: Vec<(Box<str>, Format)>,
+    /// Page starts of paged documents (empty for the others).
+    pages: Vec<Box<[u32]>>,
     text_bytes: usize,
     postings: usize,
 }
@@ -102,6 +104,7 @@ impl MemSegment {
             keys: Vec::new(),
             lens: Vec::new(),
             texts: Vec::new(),
+            pages: Vec::new(),
             text_bytes: 0,
             postings: 0,
         }
@@ -112,7 +115,7 @@ impl MemSegment {
     }
 
     /// Append a document; returns its local id.
-    pub fn add(&mut self, key: u64, text: &str, format: Format, a: &Analyzed) -> u32 {
+    pub fn add(&mut self, key: u64, text: &str, format: Format, pages: &[u32], a: &Analyzed) -> u32 {
         let doc = self.keys.len() as u32;
         for (t, h, tf) in a.terms() {
             let (id, new) = self.terms.intern(h, t);
@@ -135,6 +138,8 @@ impl MemSegment {
         self.lens.push(a.dl);
         self.text_bytes += text.len();
         self.texts.push((text.into(), format));
+        self.pages.push(pages.into());
+        self.text_bytes += 4 * pages.len();
         doc
     }
 
@@ -151,6 +156,10 @@ impl MemSegment {
     pub fn text(&self, doc: u32) -> (&str, Format) {
         let (t, f) = &self.texts[doc as usize];
         (t, *f)
+    }
+
+    pub fn pages(&self, doc: u32) -> &[u32] {
+        &self.pages[doc as usize]
     }
 
     pub fn term(&self, t: &str) -> Option<&MemList> {
@@ -185,7 +194,7 @@ impl MemSegment {
     /// Approximate heap use.
     pub fn heap_bytes(&self) -> usize {
         let lists: usize = self.lists.iter().map(|l| l.bytes.capacity() + 32).sum();
-        lists + self.terms.heap_bytes() + self.text_bytes + self.texts.capacity() * 24 + self.keys.capacity() * 12
+        lists + self.terms.heap_bytes() + self.text_bytes + self.texts.capacity() * 24 + self.pages.capacity() * 16 + self.keys.capacity() * 12
     }
 }
 
@@ -239,7 +248,7 @@ mod tests {
     fn buffer_postings() {
         let mut m = MemSegment::new(1);
         for (i, text) in ["a b a", "b c", "a"].iter().enumerate() {
-            with_analyzed(text, |a| m.add(10 + i as u64, text, Format::Plain, a));
+            with_analyzed(text, |a| m.add(10 + i as u64, text, Format::Plain, &[], a));
         }
         assert_eq!(m.term("a").unwrap().iter().collect::<Vec<_>>(), [(0, 2), (2, 1)]);
         assert_eq!(m.term("c").unwrap().iter().collect::<Vec<_>>(), [(1, 1)]);

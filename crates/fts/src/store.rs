@@ -7,7 +7,11 @@
 //! ```text
 //! block (uncompressed) := u32 n  u32 offset[n + 1]  payload
 //! payload[i]           := u8 format  utf-8 text
+//!                       | u8 (format | 0x80)  u32 pages  u32 page_start[pages]  utf-8 text
 //! ```
+//!
+//! The second form carries the byte offsets in the text where the pages
+//! of a paged document (PDF pages, slides) start.
 //!
 //! The block index holds one 16-byte entry per block, plus a sentinel:
 //! `u64 offset (in the store section)  u32 first_doc  u32 uncompressed_len`.
@@ -19,6 +23,35 @@ use crate::util::{corrupt, le_u32, le_u64};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read};
+
+/// Called with a document's slot in the request, format byte, page
+/// starts and text.
+pub type DocFn<'a> = dyn FnMut(usize, u8, &[u32], &str) + 'a;
+/// [`DocFn`] for a text prefix, also told whether the text was cut.
+pub type PrefixFn<'a> = dyn FnMut(usize, u8, &[u32], &str, bool) + 'a;
+
+/// Format-byte flag: a page table follows.
+const PAGED: u8 = 0x80;
+
+/// Bytes before the text of a stored document whose payload starts with
+/// `head` (at least the first 5 bytes when there are that many).
+fn header_len(head: &[u8]) -> usize {
+    match head {
+        [f, a, b, c, d, ..] if f & PAGED != 0 => 5 + 4 * u32::from_le_bytes([*a, *b, *c, *d]) as usize,
+        _ => 1,
+    }
+}
+
+/// A stored payload: format, page starts, text bytes.
+fn split_doc(bytes: &[u8]) -> io::Result<(u8, Vec<u32>, &[u8])> {
+    let Some(&f) = bytes.first() else { return Err(corrupt("document out of block")) };
+    let h = header_len(bytes);
+    if h > bytes.len() {
+        return Err(corrupt("document page table out of block"));
+    }
+    let pages = bytes[5.min(h)..h].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    Ok((f & !PAGED, pages, &bytes[h..]))
+}
 
 /// Target uncompressed block size. Small enough that reading one
 /// document (snippets, the proximity re-rank of up to 200 candidates)
@@ -68,9 +101,19 @@ impl StoreWriter {
         self.index.extend_from_slice(&(raw_len as u32).to_le_bytes());
     }
 
-    pub fn add(&mut self, out: &mut Out, text: &str, format: u8) -> io::Result<()> {
+    /// Append a document; `pages` are the byte offsets where its pages
+    /// start (empty: not paged).
+    pub fn add(&mut self, out: &mut Out, text: &str, format: u8, pages: &[u32]) -> io::Result<()> {
         self.offsets.push(self.payload.len() as u32);
-        self.payload.push(format);
+        if pages.is_empty() {
+            self.payload.push(format & !PAGED);
+        } else {
+            self.payload.push(format | PAGED);
+            self.payload.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+            for p in pages {
+                self.payload.extend_from_slice(&p.to_le_bytes());
+            }
+        }
         self.payload.extend_from_slice(text.as_bytes());
         self.next_doc += 1;
         if self.payload.len() >= BLOCK_BYTES {
@@ -191,8 +234,8 @@ impl Block {
         le_u32(&self.raw, 0) as usize
     }
 
-    /// Document `i` of the block: format byte and text.
-    pub fn doc(&self, i: usize) -> io::Result<(u8, &str)> {
+    /// Document `i` of the block: format byte, page starts and text.
+    pub fn doc(&self, i: usize) -> io::Result<(u8, Vec<u32>, &str)> {
         let n = self.len();
         let base = 4 + 4 * (n + 1);
         if i >= n || base > self.raw.len() {
@@ -201,8 +244,9 @@ impl Block {
         let a = base + le_u32(&self.raw, 4 + 4 * i) as usize;
         let b = base + le_u32(&self.raw, 8 + 4 * i) as usize;
         let bytes = self.raw.get(a..b).filter(|s| !s.is_empty()).ok_or_else(|| corrupt("document out of block"))?;
-        let text = std::str::from_utf8(&bytes[1..]).map_err(|_| corrupt("document text is not UTF-8"))?;
-        Ok((bytes[0], text))
+        let (f, pages, text) = split_doc(bytes)?;
+        let text = std::str::from_utf8(text).map_err(|_| corrupt("document text is not UTF-8"))?;
+        Ok((f, pages, text))
     }
 }
 
@@ -239,11 +283,11 @@ impl<'a> StoreView<'a> {
 
     /// Call `f` on each of `docs` (all in block `b`), decompressing the
     /// block once.
-    pub fn with_docs(&self, b: usize, docs: &[u32], f: &mut dyn FnMut(usize, u8, &str)) -> io::Result<()> {
+    pub fn with_docs(&self, b: usize, docs: &[u32], f: &mut DocFn) -> io::Result<()> {
         let block = self.block(b)?;
         for (i, &d) in docs.iter().enumerate() {
-            let (fmt, t) = block.doc(d.wrapping_sub(block.first_doc) as usize)?;
-            f(i, fmt, t);
+            let (fmt, pages, t) = block.doc(d.wrapping_sub(block.first_doc) as usize)?;
+            f(i, fmt, &pages, t);
         }
         Ok(())
     }
@@ -252,14 +296,14 @@ impl<'a> StoreView<'a> {
     /// `max` bytes (at a character boundary; `f` is told whether it was
     /// cut). A block larger than the prefixes asked for (a large document
     /// has a block of its own) is decompressed only as far as they reach.
-    pub fn with_doc_prefixes(&self, b: usize, docs: &[u32], max: usize, f: &mut dyn FnMut(usize, u8, &str, bool)) -> io::Result<()> {
+    pub fn with_doc_prefixes(&self, b: usize, docs: &[u32], max: usize, f: &mut PrefixFn) -> io::Result<()> {
         let r = self.raw_block(b)?;
         if (r.raw_len as usize) <= max.saturating_add(BLOCK_BYTES) {
             let block = unpack(&r)?;
             for (i, &d) in docs.iter().enumerate() {
-                let (fmt, t) = block.doc(d.wrapping_sub(block.first_doc) as usize)?;
+                let (fmt, pages, t) = block.doc(d.wrapping_sub(block.first_doc) as usize)?;
                 let cut = floor_char_boundary(t, max);
-                f(i, fmt, &t[..cut], cut < t.len());
+                f(i, fmt, &pages, &t[..cut], cut < t.len());
             }
             return Ok(());
         }
@@ -273,35 +317,46 @@ impl<'a> StoreView<'a> {
         let mut offsets = vec![0u8; 4 * (n + 1)];
         dec.read_exact(&mut offsets)?;
         let off = |i: usize| le_u32(&offsets, 4 * i) as usize;
+        let mut payload = Vec::new();
+        // Decode the payload up to `upto` bytes (or its end).
+        let mut fill = |payload: &mut Vec<u8>, upto: usize| -> io::Result<()> {
+            if payload.len() < upto {
+                (&mut dec).take((upto - payload.len()) as u64).read_to_end(payload)?;
+            }
+            Ok(())
+        };
         let mut spans = Vec::with_capacity(docs.len());
         for &d in docs {
             let i = d.wrapping_sub(r.first_doc) as usize;
             if i >= n || off(i) >= off(i + 1) {
                 return Err(corrupt("document block index out of range"));
             }
-            // Format byte plus at most `max` text bytes.
-            spans.push((off(i), off(i + 1).min(off(i).saturating_add(1 + max)), off(i + 1)));
+            // The header (format byte, page table) plus at most `max` text bytes.
+            fill(&mut payload, off(i + 1).min(off(i) + 5))?;
+            let head = payload.get(off(i)..).ok_or_else(|| corrupt("document out of block"))?;
+            let h = header_len(&head[..head.len().min(off(i + 1) - off(i))]);
+            spans.push((off(i), off(i + 1).min(off(i).saturating_add(h).saturating_add(max)), off(i + 1)));
         }
         let need = spans.iter().map(|s| s.1).max().unwrap_or(0);
-        let mut payload = Vec::with_capacity(need);
-        (&mut dec).take(need as u64).read_to_end(&mut payload)?;
+        fill(&mut payload, need)?;
         for (i, &(a, b, end)) in spans.iter().enumerate() {
             let bytes = payload.get(a..b).filter(|s| !s.is_empty()).ok_or_else(|| corrupt("document out of block"))?;
-            let text = match std::str::from_utf8(&bytes[1..]) {
+            let (fmt, pages, text) = split_doc(bytes)?;
+            let text = match std::str::from_utf8(text) {
                 Ok(t) => t,
                 // Cut inside a character: keep the complete ones.
-                Err(e) if e.error_len().is_none() && b < end => std::str::from_utf8(&bytes[1..1 + e.valid_up_to()]).expect("valid prefix"),
+                Err(e) if e.error_len().is_none() && b < end => std::str::from_utf8(&text[..e.valid_up_to()]).expect("valid prefix"),
                 Err(_) => return Err(corrupt("document text is not UTF-8")),
             };
-            f(i, bytes[0], text, b < end);
+            f(i, fmt, &pages, text, b < end);
         }
         Ok(())
     }
 
-    pub fn doc(&self, doc: u32) -> io::Result<(u8, String)> {
+    pub fn doc(&self, doc: u32) -> io::Result<(u8, Vec<u32>, String)> {
         let block = self.block(self.block_of(doc))?;
-        let (f, t) = block.doc(doc.wrapping_sub(block.first_doc) as usize)?;
-        Ok((f, t.to_string()))
+        let (f, pages, t) = block.doc(doc.wrapping_sub(block.first_doc) as usize)?;
+        Ok((f, pages, t.to_string()))
     }
 }
 

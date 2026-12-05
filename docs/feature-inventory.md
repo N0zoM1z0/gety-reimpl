@@ -15,7 +15,7 @@ unlimited here.
 | | First-launch scope wizard | P5 | done: known folders (Documents, Desktop, Downloads, Pictures) and fixed drives, *Add folder…*, Index / Skip, remembered; also from the tray menu | app self-test (temporary candidate folders), `scope` unit tests, `--screenshot --wizard` |
 | **Extraction** | Plain text with encoding detection, Markdown, HTML → Markdown | P2 | done | `gy-extract` tests |
 | | DOCX, PPTX, XLSX (cell anchors), ODF; also legacy DOC/PPT/XLS, EPUB, RTF | P2 | done | `gy-extract` tests |
-| | PDF text with pages and layout blocks | P2 | text and pages through PDFium (pinned build fetched on first use); layout blocks not yet | `gy-extract` PDF tests (with PDFium) |
+| | PDF text with pages and layout blocks | P2 | text and pages through PDFium (pinned build fetched on first use); page starts kept in the full-text store (`total_pages`, snippet `page_num`, page-range retrieval with the reference's clamping and errors); layout blocks not yet | `gy-extract` PDF tests (with PDFium), `gy-fts` paged-document test, `gy-host` page-range test |
 | | HWP (HWP 5 binary, HWPX) | P6 | done (encrypted/distribution documents reported as such) | `gy-extract` tests |
 | | OCR of images and scanned pages (cross-platform model; platform OCR optional) | P6 | done: `gy-ocr` (PP-OCRv5 mobile on `gy-infer`, pure Rust) in the deep pass for images and for PDF pages without a text layer, at background priority; models fetched on first use, released when idle; platform OCR backends not used | `gy-ocr` tests (CER 0.60 %, same as RapidOCR on the same models), end-to-end search of an image and a scanned PDF |
 | | Re-extraction of a document or folder (`doc reindex`, `connector rebuild`) | P4 | done | `gy-host` tests |

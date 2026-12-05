@@ -105,6 +105,8 @@ struct Hit {
     strategies: u32,
     snippets: Vec<crate::plug::Snippet>,
     markdown: bool,
+    /// Page count of a paged document (0: not paged).
+    pages: u32,
 }
 
 /// Which custom-connector documents a request may return.
@@ -252,12 +254,12 @@ impl Engine {
         let page: Vec<&gy_search::Fused<u64>> = fused.iter().skip(p.offset).take(limit).collect();
         // Snippets of the whole page in one pass (each stored block read once).
         let file_keys: Vec<u64> = page.iter().map(|f| f.key).filter(|k| k & crate::custom::CUSTOM_BIT == 0).collect();
-        let mut snips: std::collections::HashMap<u64, (Vec<crate::plug::Snippet>, bool)> = match &self.content {
+        let mut snips: std::collections::HashMap<u64, (Vec<crate::plug::Snippet>, bool, u32)> = match &self.content {
             Some(c) if !q.is_empty() => {
                 let n = p.max_snippets.unwrap_or(2).min(10);
                 file_keys.iter().copied().zip(c.snippets_many(&file_keys, &q, n)).filter_map(|(k, r)| r.map(|r| (k, r))).collect()
             }
-            Some(c) => file_keys.iter().copied().zip(c.snippets_many(&file_keys, &q, 0)).filter_map(|(k, r)| r.map(|(_, md)| (k, (Vec::new(), md)))).collect(),
+            Some(c) => file_keys.iter().copied().zip(c.snippets_many(&file_keys, &q, 0)).filter_map(|(k, r)| r.map(|(_, md, n)| (k, (Vec::new(), md, n)))).collect(),
             None => Default::default(),
         };
         let results: Vec<Value> = page
@@ -266,8 +268,8 @@ impl Engine {
                 if f.key & crate::custom::CUSTOM_BIT != 0 {
                     return self.render_custom_hit(f.key, &p.query, &q, f.score, f.strategies.0, now_ft);
                 }
-                let (s, md) = snips.remove(&f.key).unwrap_or_default();
-                self.render_hit(&cat, f.key as EntryId, &p.query, Hit { score: f.score, strategies: f.strategies.0, snippets: s, markdown: md }, now_ft)
+                let (s, md, pages) = snips.remove(&f.key).unwrap_or_default();
+                self.render_hit(&cat, f.key as EntryId, &p.query, Hit { score: f.score, strategies: f.strategies.0, snippets: s, markdown: md, pages }, now_ft)
             })
             .collect();
         trace.mark("render");
@@ -337,7 +339,7 @@ impl Engine {
     }
 
     fn render_hit(&self, cat: &Catalog, id: EntryId, raw: &str, hit: Hit, now_ft: u64) -> Value {
-        let Hit { score, strategies, snippets, markdown } = hit;
+        let Hit { score, strategies, snippets, markdown, pages } = hit;
         let name = cat.name(id);
         let hl: Vec<Value> = title::highlights(name, raw)
             .into_iter()
@@ -347,11 +349,15 @@ impl Engine {
             Some(_) => snippets
                 .into_iter()
                 .map(|s| {
-                    json!({
+                    let mut v = json!({
                         "highlighted_text": {"text": s.text, "highlights": s.highlights.iter().map(|h| json!({"utf16_range": {"start": h.start, "end": h.end}})).collect::<Vec<_>>()},
                         "utf16_chars_offset": s.utf16_offset,
                         "utf16_chars_len": s.utf16_len,
-                    })
+                    });
+                    if let Some(n) = s.page {
+                        v["page_num"] = json!(n);
+                    }
+                    v
                 })
                 .collect(),
             _ => Vec::new(),
@@ -359,7 +365,7 @@ impl Engine {
         let source = self.source_in(cat, id);
         let mtime = cat.mtime(id);
         let tags = if now_ft.saturating_sub(mtime) < RECENT_SECS * 10_000_000 { json!([{"type": "recently_updated"}]) } else { Value::Null };
-        json!({
+        let mut v = json!({
             "connector_id": source.as_ref().map(|s| s.id.clone()).unwrap_or_default(),
             "connector_type_key": source.as_ref().map(|s| s.kind.clone()).unwrap_or_else(|| "folder".into()),
             "doc_id": cat.file_ref(id).to_string(),
@@ -371,7 +377,12 @@ impl Engine {
             "matched_strategies": strategies,
             "match_score": score as f32 as f64,
             "meta_info": {"doc_link": {"type": "file", "data": cat.path(id)}, "tags": tags},
-        })
+        });
+        // Paged documents (the reference: PDFs) carry their page count.
+        if pages > 0 {
+            v["total_pages"] = json!(pages);
+        }
+        v
     }
 
     fn render_custom_hit(&self, key: u64, raw: &str, q: &gy_text::Query, score: f64, strategies: u32, now_ft: u64) -> Value {
@@ -442,17 +453,22 @@ impl Engine {
             }));
         }
         let id = self.find_doc(connector, doc).ok_or(SearchError { kind: "resource_not_found", message: format!("no document {doc} in {connector}") })?;
-        let cat = self.catalog.read().unwrap();
-        let (text, md) = self.content.as_ref().and_then(|c| c.content(id as u64)).unwrap_or_default();
-        if page_start.is_some() || page_end.is_some() {
-            return Err(SearchError { kind: "unsupported_page_retrieval", message: "this document has no pages".into() });
-        }
+        // Read the text before taking the catalog lock (it may decompress
+        // megabytes).
+        let (text, md, pages) = self.content.as_ref().and_then(|c| c.content_paged(id as u64)).unwrap_or_default();
+        let (text, page_context) = if page_start.is_some() || page_end.is_some() {
+            let (scope, ctx) = page_range(&text, &pages, page_start, page_end)?;
+            (scope.to_string(), Some(ctx))
+        } else {
+            (text, None)
+        };
         let body: String = match offset {
             Some(o) => text.chars().skip(o).collect(),
             None => text,
         };
+        let cat = self.catalog.read().unwrap();
         let mtime = cat.mtime(id);
-        Ok(json!({
+        let mut v = json!({
             "connector_id": connector,
             "doc_id": doc,
             "title": cat.name(id),
@@ -464,6 +480,66 @@ impl Engine {
             "parent_id": cat.file_ref(cat.parent(id)).to_string(),
             "extraction_status": cat.state(id).as_str(),
             "content": body,
-        }))
+        });
+        if let Some(ctx) = page_context {
+            v["page_context"] = ctx;
+        }
+        Ok(v)
+    }
+}
+
+/// Pages `start..=end` (1-based) of a text whose pages start at `pages`,
+/// and the reference's `page_context`. A missing start is page 1, a
+/// missing end the last page; an end past the last page is clamped to it.
+fn page_range<'a>(text: &'a str, pages: &[u32], start: Option<usize>, end: Option<usize>) -> Result<(&'a str, Value), SearchError> {
+    let invalid = |m: String| SearchError { kind: "request_validation_failed", message: m };
+    if pages.is_empty() {
+        return Err(SearchError { kind: "unsupported_page_retrieval", message: "document does not support page-based content retrieval".into() });
+    }
+    let total = pages.len();
+    let (s, e) = (start.unwrap_or(1), end.unwrap_or(total.max(start.unwrap_or(1))));
+    if s < 1 || e < 1 {
+        return Err(invalid("page_start and page_end must be greater than or equal to 1".into()));
+    }
+    if e < s {
+        return Err(invalid("page_end must be greater than or equal to page_start".into()));
+    }
+    if s > total {
+        return Err(SearchError { kind: "page_out_of_range", message: format!("requested pages {s}-{e} are out of range for this document (total pages: {total})") });
+    }
+    let actual_end = e.min(total);
+    let at = |i: usize| -> usize {
+        let b = pages.get(i).map_or(text.len(), |&p| (p as usize).min(text.len()));
+        (0..=b).rev().find(|&x| text.is_char_boundary(x)).unwrap_or(0)
+    };
+    let (a, b) = (at(s - 1), at(actual_end));
+    let ctx = json!({
+        "requestedStart": start, "requestedEnd": end, "actualStart": s, "actualEnd": actual_end,
+        "clamped": actual_end != e, "totalPages": total,
+    });
+    Ok((&text[a..b.max(a)], ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_range;
+    use serde_json::json;
+
+    #[test]
+    fn page_ranges_follow_the_reference() {
+        let text = "one\n\ntwo\n\nthree";
+        let pages = [0, 5, 10];
+        let get = |s, e| page_range(text, &pages, s, e).map(|(t, c)| (t.to_string(), c)).map_err(|e| e.kind);
+        assert_eq!(get(Some(2), Some(2)).unwrap().0, "two\n\n");
+        assert_eq!(get(Some(2), None).unwrap().0, "two\n\nthree");
+        assert_eq!(get(None, Some(1)).unwrap().0, "one\n\n");
+        // An end past the last page is clamped.
+        let (t, ctx) = get(Some(3), Some(9)).unwrap();
+        assert_eq!(t, "three");
+        assert_eq!(ctx, json!({"requestedStart": 3, "requestedEnd": 9, "actualStart": 3, "actualEnd": 3, "clamped": true, "totalPages": 3}));
+        assert_eq!(get(Some(4), Some(5)).unwrap_err(), "page_out_of_range");
+        assert_eq!(get(Some(0), Some(1)).unwrap_err(), "request_validation_failed");
+        assert_eq!(get(Some(2), Some(1)).unwrap_err(), "request_validation_failed");
+        assert_eq!(page_range(text, &[], Some(1), None).unwrap_err().kind, "unsupported_page_retrieval");
     }
 }

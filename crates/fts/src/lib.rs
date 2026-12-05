@@ -169,6 +169,27 @@ pub struct Snippet {
     pub utf16_len: usize,
     /// Highlighted ranges, UTF-16 units relative to `text`.
     pub highlights: Vec<std::ops::Range<usize>>,
+    /// Offset in the content of the first highlight (of the span when
+    /// nothing is highlighted), bytes.
+    pub hit_offset: usize,
+    /// The 1-based page of that highlight, for paged documents.
+    pub page: Option<u32>,
+}
+
+/// Called with a document's text (prefix), format, page starts and
+/// whether the text was cut.
+type PagedFn<'a, T> = dyn Fn(&str, Format, &[u32], bool) -> T + Sync + 'a;
+
+/// The 1-based page holding byte `offset` of a text whose pages start at
+/// `pages` (`None` when the text is not paged).
+pub fn page_of(pages: &[u32], offset: usize) -> Option<u32> {
+    (!pages.is_empty()).then(|| pages.partition_point(|&s| s as usize <= offset).max(1) as u32)
+}
+
+fn set_pages(snippets: &mut [Snippet], pages: &[u32]) {
+    for s in snippets {
+        s.page = page_of(pages, s.hit_offset);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -398,13 +419,22 @@ impl Index {
     /// Add or replace the document `key`. Visible to searches immediately,
     /// durable after the next [`Index::commit`].
     pub fn upsert(&self, key: DocKey, text: &str, format: Format) -> io::Result<()> {
+        self.upsert_paged(key, text, format, &[])
+    }
+
+    /// [`upsert`](Self::upsert) of a paged document (PDF pages, slides):
+    /// `pages` are the byte offsets in `text` where its pages start, in
+    /// order; offsets past the text are dropped.
+    pub fn upsert_paged(&self, key: DocKey, text: &str, format: Format, pages: &[u32]) -> io::Result<()> {
+        let n = pages.partition_point(|&p| (p as usize) <= text.len());
+        let pages = &pages[..n];
         // Tokenize before taking the lock.
         let full = mem::with_analyzed(text, |a| {
             let mut g = self.write();
             if let Some(old) = g.keys.get(&key).copied() {
                 g.kill(old);
             }
-            let doc = g.active.add(key, text, format, a);
+            let doc = g.active.add(key, text, format, pages, a);
             let src = g.active.id;
             g.keys.insert(key, Loc { src, doc });
             g.live_docs += 1;
@@ -544,22 +574,28 @@ impl Index {
 
     /// The stored text of `key` and its format.
     pub fn content(&self, key: DocKey) -> Option<(String, Format)> {
+        self.content_paged(key).map(|(t, f, _)| (t, f))
+    }
+
+    /// The stored text of `key`, its format and its page starts (empty
+    /// when it is not paged).
+    pub fn content_paged(&self, key: DocKey) -> Option<(String, Format, Vec<u32>)> {
         let (seg, doc) = {
             let g = self.read();
             let loc = *g.keys.get(&key)?;
             if loc.src == g.active.id {
                 let (t, f) = g.active.text(loc.doc);
-                return Some((t.to_string(), f));
+                return Some((t.to_string(), f, g.active.pages(loc.doc).to_vec()));
             }
             match &g.sources.iter().find(|s| s.id == loc.src)?.kind {
                 Kind::Frozen(m) => {
                     let (t, f) = m.text(loc.doc);
-                    return Some((t.to_string(), f));
+                    return Some((t.to_string(), f, m.pages(loc.doc).to_vec()));
                 }
                 Kind::Disk(seg) => (seg.clone(), loc.doc),
             }
         };
-        seg.doc(doc).ok().map(|(f, t)| (t, Format::from_u8(f)))
+        seg.doc(doc).ok().map(|(f, p, t)| (t, Format::from_u8(f), p))
     }
 
     /// `f` applied to the stored text of each of `keys` (`None` for unknown
@@ -575,9 +611,15 @@ impl Index {
     /// the text was cut. Large documents are decompressed only as far as
     /// the prefix reaches.
     pub fn map_content_prefixes<T: Send>(&self, keys: &[DocKey], threads: usize, max: usize, f: &(dyn Fn(&str, Format, bool) -> T + Sync)) -> Vec<Option<T>> {
-        let cut = |t: &str, fmt: Format| {
+        self.map_paged_prefixes(keys, threads, max, &|t, fmt, _, cut| f(t, fmt, cut))
+    }
+
+    /// [`map_content_prefixes`](Self::map_content_prefixes), `f` also
+    /// given the page starts.
+    fn map_paged_prefixes<T: Send>(&self, keys: &[DocKey], threads: usize, max: usize, f: &PagedFn<T>) -> Vec<Option<T>> {
+        let cut = |t: &str, fmt: Format, pages: &[u32]| {
             let n = store::floor_char_boundary(t, max);
-            f(&t[..n], fmt, n < t.len())
+            f(&t[..n], fmt, pages, n < t.len())
         };
         let mut out: Vec<Option<T>> = (0..keys.len()).map(|_| None).collect();
         // (source id, block) -> documents of that block to read.
@@ -588,13 +630,13 @@ impl Index {
                 let Some(loc) = g.keys.get(key) else { continue };
                 if loc.src == g.active.id {
                     let (t, fmt) = g.active.text(loc.doc);
-                    out[slot] = Some(cut(t, fmt));
+                    out[slot] = Some(cut(t, fmt, g.active.pages(loc.doc)));
                     continue;
                 }
                 match g.sources.iter().find(|s| s.id == loc.src).map(|s| &s.kind) {
                     Some(Kind::Frozen(m)) => {
                         let (t, fmt) = m.text(loc.doc);
-                        out[slot] = Some(cut(t, fmt));
+                        out[slot] = Some(cut(t, fmt, m.pages(loc.doc)));
                     }
                     Some(Kind::Disk(seg)) if loc.doc < seg.n_docs => {
                         let b = seg.store().block_of(loc.doc);
@@ -610,9 +652,9 @@ impl Index {
             for r in part {
                 let ids: Vec<u32> = r.docs.iter().map(|d| d.1).collect();
                 let _ = if max == usize::MAX {
-                    r.seg.store().with_docs(r.block, &ids, &mut |i, fmt, t| got.push((r.docs[i].0, f(t, Format::from_u8(fmt), false))))
+                    r.seg.store().with_docs(r.block, &ids, &mut |i, fmt, p, t| got.push((r.docs[i].0, f(t, Format::from_u8(fmt), p, false))))
                 } else {
-                    r.seg.store().with_doc_prefixes(r.block, &ids, max, &mut |i, fmt, t, cut| got.push((r.docs[i].0, f(t, Format::from_u8(fmt), cut))))
+                    r.seg.store().with_doc_prefixes(r.block, &ids, max, &mut |i, fmt, p, t, cut| got.push((r.docs[i].0, f(t, Format::from_u8(fmt), p, cut))))
                 };
             }
             got
@@ -633,25 +675,31 @@ impl Index {
         out
     }
 
-    /// Snippets (as [`Index::snippets`]) and the stored format of several
-    /// documents, reading each compressed block once, in parallel.
-    pub fn snippets_many(&self, keys: &[DocKey], q: &gy_text::Query, max: usize, threads: usize) -> Vec<Option<(Vec<Snippet>, Format)>> {
+    /// Snippets (as [`Index::snippets`]), the stored format and the
+    /// number of pages (0: not paged) of several documents, reading each
+    /// compressed block once, in parallel.
+    pub fn snippets_many(&self, keys: &[DocKey], q: &gy_text::Query, max: usize, threads: usize) -> Vec<Option<(Vec<Snippet>, Format, u32)>> {
         // The first chunk of every document; documents with no match there
         // (long ones matching further on) are searched again over their
         // first SNIPPET_SCAN bytes. Matches beyond that get no snippet:
         // a page of results stays fast whatever the documents' size.
-        let mut out = self.map_content_prefixes(keys, threads, snippet::CHUNK, &|text, format, cut| (snippet::snippets(text, format, q, max), format, cut));
-        let again: Vec<usize> = (0..keys.len()).filter(|&i| out[i].as_ref().is_some_and(|(s, _, cut)| s.is_empty() && *cut)).collect();
+        let scan = |text: &str, format: Format, pages: &[u32], cut: bool| {
+            let mut s = snippet::snippets(text, format, q, max);
+            set_pages(&mut s, pages);
+            (s, format, pages.len() as u32, cut)
+        };
+        let mut out = self.map_paged_prefixes(keys, threads, snippet::CHUNK, &scan);
+        let again: Vec<usize> = (0..keys.len()).filter(|&i| out[i].as_ref().is_some_and(|(s, _, _, cut)| s.is_empty() && *cut)).collect();
         if !again.is_empty() {
             let more_keys: Vec<DocKey> = again.iter().map(|&i| keys[i]).collect();
-            let more = self.map_content_prefixes(&more_keys, threads, SNIPPET_SCAN, &|text, format, cut| (snippet::snippets(text, format, q, max), format, cut));
+            let more = self.map_paged_prefixes(&more_keys, threads, SNIPPET_SCAN, &scan);
             for (i, r) in again.into_iter().zip(more) {
                 if r.is_some() {
                     out[i] = r;
                 }
             }
         }
-        out.into_iter().map(|r| r.map(|(s, format, _)| (s, format))).collect()
+        out.into_iter().map(|r| r.map(|(s, format, pages, _)| (s, format, pages))).collect()
     }
 
     /// Up to `max` snippets of `key` for `q`, best first; none when the
@@ -661,8 +709,12 @@ impl Index {
     /// searched (see [`snippets_many`](Self::snippets_many) for a bounded
     /// search of many documents).
     pub fn snippets(&self, key: DocKey, q: &gy_text::Query, max: usize) -> Vec<Snippet> {
-        match self.content(key) {
-            Some((text, format)) => snippet::snippets(&text, format, q, max),
+        match self.content_paged(key) {
+            Some((text, format, pages)) => {
+                let mut s = snippet::snippets(&text, format, q, max);
+                set_pages(&mut s, &pages);
+                s
+            }
             None => Vec::new(),
         }
     }
@@ -789,7 +841,7 @@ fn write_buffer(path: &Path, m: &MemSegment, dead: &Bitmap) -> io::Result<Option
         }
         remap[doc as usize] = w.n_docs();
         let (text, format) = m.text(doc);
-        w.add_doc(m.key(doc), m.dl(doc), text, format.to_u8())?;
+        w.add_doc(m.key(doc), m.dl(doc), text, format.to_u8(), m.pages(doc))?;
     }
     for (term, list) in m.sorted_terms() {
         if dead.count() == 0 {
@@ -889,9 +941,9 @@ fn merge(path: &Path, inputs: &[MergeInput]) -> io::Result<Option<Vec<Vec<u32>>>
                     if dead.get(d) {
                         continue;
                     }
-                    let (format, text) = block.doc((d - raw.first_doc) as usize)?;
+                    let (format, pages, text) = block.doc((d - raw.first_doc) as usize)?;
                     remap[d as usize] = w.n_docs();
-                    w.add_doc(s.key(d), s.dl(d), text, format)?;
+                    w.add_doc(s.key(d), s.dl(d), text, format, &pages)?;
                 }
             }
         }

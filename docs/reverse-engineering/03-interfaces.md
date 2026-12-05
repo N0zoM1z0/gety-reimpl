@@ -129,8 +129,20 @@ gety-reimpl answers the same envelope and shapes. It also keeps `GET
 `sort_by`, `sort_order`, `update_time_from`, `update_time_to`, `facets`)
 and `GET /api/v1/status`, and reads `update_time_filter` as `{from, to}`
 (or `{start, end}`). `max_snippet_len_in_chars` is accepted and ignored
-(windows are 160 UTF-16 units). Page numbers (`total_pages`,
-`page_num`, page ranges) are not stored yet.
+(windows are 160 UTF-16 units). Paged documents (PDF pages, slides) keep
+their page starts in the full-text store: results carry `total_pages`,
+snippets `page_num` (the page of the first highlight), and `page_start` /
+`page_end` select pages.
+
+Page ranges (`GetDoc`, `gety doc --page-start/--page-end`, REST), from
+the reference's messages: pages are 1-based; an end past the last page
+is clamped to it (`clamped: true`); a start past it is
+`PAGE_OUT_OF_RANGE` ("requested pages S-E are out of range for this
+document (total pages: N)"); a start or end below 1, or an end before the
+start, is `REQUEST_VALIDATION_FAILED`; a document without pages is
+`UNSUPPORTED_PAGE_RETRIEVAL` ("document does not support page-based
+content retrieval"). A missing end reads as the last page here (not
+confirmed on the reference).
 
 **Data sharing control.** `general.data_sharing_control` decides whether
 API/MCP access needs confirmation: `always_allow`, or ask every time (a

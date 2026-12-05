@@ -775,7 +775,7 @@ impl Engine {
         let state = match &result {
             Ok(ex) => {
                 if let Some(c) = &self.content {
-                    if let Err(err) = c.upsert(id as u64, &ex.text, ex.markdown) {
+                    if let Err(err) = c.upsert_paged(id as u64, &ex.text, ex.markdown, &ex.page_starts()) {
                         self.error("content", format!("index write failed: {err}"));
                         return;
                     }
@@ -846,7 +846,7 @@ impl Engine {
         let state = match x.extract_deep(Path::new(&path), ty) {
             Ok(ex) => {
                 if let Some(c) = &self.content
-                    && let Err(err) = c.upsert(id as u64, &ex.text, ex.markdown)
+                    && let Err(err) = c.upsert_paged(id as u64, &ex.text, ex.markdown, &ex.page_starts())
                 {
                     self.error("content", format!("index write failed: {err}"));
                     return;

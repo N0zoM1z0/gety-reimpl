@@ -49,18 +49,21 @@ pub fn snippets(text: &str, format: Format, q: &Query, max: usize) -> Vec<Snippe
     }
     let (mut start, mut u16_start) = (0usize, 0usize);
     let (mut buf, mut lower) = (String::new(), Vec::new());
+    // Built once: `terms()` allocates and de-duplicates.
+    let terms = q.terms();
     while start < text.len() {
         let end = chunk_end(text, start);
         let chunk = &text[start..end];
         let mut any = false;
         gy_text::for_each_term(chunk, &mut buf, &mut lower, |t| {
-            any = any || q.terms().iter().any(|qt| if qt.prefix { t.starts_with(qt.text.as_bytes()) } else { t == qt.text.as_bytes() });
+            any = any || terms.iter().any(|qt| if qt.prefix { t.starts_with(qt.text.as_bytes()) } else { t == qt.text.as_bytes() });
         });
         if any {
             let mut found = snippets_whole(chunk, format, q, max);
             if !found.is_empty() {
                 for s in &mut found {
                     s.utf16_offset += u16_start;
+                    s.hit_offset += start;
                 }
                 return found;
             }
@@ -269,8 +272,9 @@ fn render(text: &str, format: Format, toks: &[Tok], ws: usize, we: usize) -> Sni
         let (a, b) = kept[i];
         anchors[i].1 + gy_text::utf16_len(&text[a..p.clamp(a, b)])
     };
+    let hit_offset = hl.first().map_or(start, |h| h.0);
     let highlights = hl.into_iter().map(|(a, b)| map(a)..map(b)).filter(|r| r.start < r.end).collect();
-    Snippet { text: snippet, utf16_offset: toks[ws].u0, utf16_len: toks[we].u1 - toks[ws].u0, highlights }
+    Snippet { text: snippet, utf16_offset: toks[ws].u0, utf16_len: toks[we].u1 - toks[ws].u0, highlights, hit_offset, page: None }
 }
 
 /// Byte ranges of `text[start..end]` kept for a Markdown snippet: heading

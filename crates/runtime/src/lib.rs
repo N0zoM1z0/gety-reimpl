@@ -109,9 +109,16 @@ const RERANK_THREADS: usize = 4;
 /// The full-text index (`gy-fts`) behind the host's content trait.
 struct Fts(gy_fts::Index);
 
+fn snippet(s: gy_fts::Snippet) -> Snippet {
+    Snippet { text: s.text, utf16_offset: s.utf16_offset, utf16_len: s.utf16_len, highlights: s.highlights, page: s.page }
+}
+
 impl ContentIndex for Fts {
     fn upsert(&self, key: u64, text: &str, markdown: bool) -> std::io::Result<()> {
-        self.0.upsert(key, text, if markdown { gy_fts::Format::Markdown } else { gy_fts::Format::Plain })
+        self.upsert_paged(key, text, markdown, &[])
+    }
+    fn upsert_paged(&self, key: u64, text: &str, markdown: bool, pages: &[u32]) -> std::io::Result<()> {
+        self.0.upsert_paged(key, text, if markdown { gy_fts::Format::Markdown } else { gy_fts::Format::Plain }, pages)
     }
     fn delete(&self, key: u64) -> std::io::Result<()> {
         self.0.delete(key)
@@ -149,23 +156,21 @@ impl ContentIndex for Fts {
         self.0
             .snippets(key, q, max)
             .into_iter()
-            .map(|s| Snippet { text: s.text, utf16_offset: s.utf16_offset, utf16_len: s.utf16_len, highlights: s.highlights })
+            .map(snippet)
             .collect()
     }
-    fn snippets_many(&self, keys: &[u64], q: &gy_text::Query, max: usize) -> Vec<Option<(Vec<Snippet>, bool)>> {
+    fn snippets_many(&self, keys: &[u64], q: &gy_text::Query, max: usize) -> Vec<Option<(Vec<Snippet>, bool, u32)>> {
         self.0
             .snippets_many(keys, q, max, RERANK_THREADS)
             .into_iter()
-            .map(|r| {
-                r.map(|(snips, f)| {
-                    let snips = snips.into_iter().map(|s| Snippet { text: s.text, utf16_offset: s.utf16_offset, utf16_len: s.utf16_len, highlights: s.highlights }).collect();
-                    (snips, matches!(f, gy_fts::Format::Markdown))
-                })
-            })
+            .map(|r| r.map(|(snips, f, pages)| (snips.into_iter().map(snippet).collect(), matches!(f, gy_fts::Format::Markdown), pages)))
             .collect()
     }
     fn content(&self, key: u64) -> Option<(String, bool)> {
         self.0.content(key).map(|(t, f)| (t, matches!(f, gy_fts::Format::Markdown)))
+    }
+    fn content_paged(&self, key: u64) -> Option<(String, bool, Vec<u32>)> {
+        self.0.content_paged(key).map(|(t, f, p)| (t, matches!(f, gy_fts::Format::Markdown), p))
     }
     fn contains(&self, key: u64) -> bool {
         self.0.contains(key)

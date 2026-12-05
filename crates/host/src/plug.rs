@@ -16,6 +16,13 @@ pub struct Extracted {
     pub pages: Vec<std::ops::Range<usize>>,
 }
 
+impl Extracted {
+    /// Byte offsets where the pages start (empty: not paged).
+    pub fn page_starts(&self) -> Vec<u32> {
+        self.pages.iter().map(|p| p.start.min(u32::MAX as usize) as u32).collect()
+    }
+}
+
 pub trait Extractor: Send + Sync {
     /// Extract `path` of type `ty` (the fast pass). `Err` marks the
     /// document failed.
@@ -41,22 +48,35 @@ pub struct Snippet {
     pub utf16_len: usize,
     /// UTF-16 ranges relative to `text`.
     pub highlights: Vec<std::ops::Range<usize>>,
+    /// The 1-based page of the first highlight, for paged documents.
+    pub page: Option<u32>,
 }
 
 pub trait ContentIndex: Send + Sync {
     fn upsert(&self, key: u64, text: &str, markdown: bool) -> std::io::Result<()>;
+    /// [`upsert`](Self::upsert) with the byte offsets where the document's
+    /// pages start (empty: not paged).
+    fn upsert_paged(&self, key: u64, text: &str, markdown: bool, pages: &[u32]) -> std::io::Result<()> {
+        let _ = pages;
+        self.upsert(key, text, markdown)
+    }
     fn delete(&self, key: u64) -> std::io::Result<()>;
     fn commit(&self) -> std::io::Result<()>;
     /// Ranked matches (best first, at most `limit`, 0 = all) and the total count.
     fn search(&self, q: &gy_text::Query, filter: &(dyn Fn(u64) -> bool + Sync), limit: usize) -> (Vec<(u64, f64)>, usize);
     fn snippets(&self, key: u64, q: &gy_text::Query, max: usize) -> Vec<Snippet>;
-    /// Snippets and the Markdown flag of several documents (a page of
-    /// results); `None` for documents without stored text.
-    fn snippets_many(&self, keys: &[u64], q: &gy_text::Query, max: usize) -> Vec<Option<(Vec<Snippet>, bool)>> {
-        keys.iter().map(|&k| self.content(k).map(|(_, md)| (self.snippets(k, q, max), md))).collect()
+    /// Snippets, the Markdown flag and the page count (0: not paged) of
+    /// several documents (a page of results); `None` for documents without
+    /// stored text.
+    fn snippets_many(&self, keys: &[u64], q: &gy_text::Query, max: usize) -> Vec<Option<(Vec<Snippet>, bool, u32)>> {
+        keys.iter().map(|&k| self.content(k).map(|(_, md)| (self.snippets(k, q, max), md, 0))).collect()
     }
     /// Stored text and whether it is Markdown.
     fn content(&self, key: u64) -> Option<(String, bool)>;
+    /// Stored text, whether it is Markdown, and the page starts.
+    fn content_paged(&self, key: u64) -> Option<(String, bool, Vec<u32>)> {
+        self.content(key).map(|(t, md)| (t, md, Vec::new()))
+    }
     fn contains(&self, key: u64) -> bool;
     fn maintain(&self) -> std::io::Result<()> {
         Ok(())

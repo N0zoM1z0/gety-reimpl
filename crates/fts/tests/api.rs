@@ -460,3 +460,48 @@ fn long_documents_prefixes_and_snippets() {
         assert!(many[2].as_ref().unwrap().0.is_empty());
     }
 }
+
+#[test]
+fn paged_documents_keep_their_pages() {
+    let tmp = TempDir::new("paged");
+    let idx = Index::open(tmp.path()).unwrap();
+    // Three pages; a long third page puts a match past the first chunk.
+    let (p1, p2) = ("Cover page of the report.\n\n", "Budget tables on page two.\n\n");
+    let p3 = format!("{}the closing budget note.", "filler words here ".repeat(4000));
+    let text = format!("{p1}{p2}{p3}");
+    let pages = [0, p1.len() as u32, (p1.len() + p2.len()) as u32, 10 * text.len() as u32];
+    idx.upsert_paged(7, &text, Format::Plain, &pages).unwrap();
+    idx.upsert(8, "budget without pages", Format::Plain).unwrap();
+    let q = Query::parse("budget");
+    let check = |when: &str| {
+        // The start past the text is dropped.
+        assert_eq!(idx.content_paged(7).unwrap().2, &pages[..3], "{when}");
+        assert!(idx.content_paged(8).unwrap().2.is_empty(), "{when}");
+        // The page of the hit, not of the window's start (on page one).
+        assert_eq!(idx.snippets(7, &q, 2).iter().map(|s| s.page).collect::<Vec<_>>(), [Some(2)], "{when}");
+        // A hit past the first chunk.
+        let closing = Query::parse("closing");
+        assert_eq!(idx.snippets(7, &closing, 2).iter().map(|s| s.page).collect::<Vec<_>>(), [Some(3)], "{when}");
+        assert_eq!(idx.snippets_many(&[7], &closing, 2, 1)[0].as_ref().unwrap().0[0].page, Some(3), "{when}");
+        let many = idx.snippets_many(&[7, 8, 99], &q, 2, 1);
+        let (s7, _, n7) = many[0].as_ref().unwrap();
+        assert_eq!((s7[0].page, *n7), (Some(2), 3), "{when}");
+        let (s8, _, n8) = many[1].as_ref().unwrap();
+        assert_eq!((s8[0].page, *n8), (None, 0), "{when}");
+        assert!(many[2].is_none(), "{when}");
+    };
+    check("in memory");
+    idx.commit().unwrap();
+    check("on disk");
+    // A merge that rewrites the block (a deleted neighbour) keeps them.
+    idx.upsert(9, "budget filler", Format::Plain).unwrap();
+    idx.commit().unwrap();
+    idx.delete(8).unwrap();
+    idx.upsert(8, "budget without pages", Format::Plain).unwrap();
+    idx.commit().unwrap();
+    idx.maintain().unwrap();
+    check("merged");
+    drop(idx);
+    let idx = Index::open(tmp.path()).unwrap();
+    assert_eq!(idx.content_paged(7).unwrap().2, &pages[..3]);
+}
