@@ -106,7 +106,8 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
   convolution GEMMs (~60 %), the 120 → 18 385 projection (~10 %).
 - **NTFS volume sources live**: the MFT/USN path is unit-tested on an
   `mkntfs` image but has not run on a real volume (needs elevation or the
-  `gy-service` broker).
+  `gy-service` broker); `gy dev ntfs-check` runs it on a live drive and
+  reports (`docs/usage.md`), waiting for an elevated run.
 - **MCP compatibility** has not been checked with the reference's own
   `mcp-proxy.exe` against our server.
 - **Semantic parity** stops at float noise (document sets Jaccard 0.94);

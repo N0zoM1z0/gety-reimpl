@@ -5,6 +5,8 @@
 //! gy dev title <catalog> <query> [-n N]             title search, human-readable
 //! gy dev batch-title <catalog> <queries.txt> [-n N] title search, one JSON line per query
 //! gy dev stats <catalog>                            row counts and memory
+//! gy dev ntfs-check <X:> [--compare DIR] [--journal-test] [--show]
+//!                                                   live check of an NTFS volume (Windows, elevated)
 //! ```
 
 use gy_catalog::{Catalog, Filter, FilterSettings};
@@ -91,7 +93,237 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let docs = cat.doc_ids().count();
             println!("rows {}  documents {}  memory {} KiB", cat.len(), docs, cat.memory_bytes() / 1024);
         }
+        "ntfs-check" => {
+            let letter = positional(rest).first().and_then(|v| v.chars().next()).ok_or("usage: gy dev ntfs-check <X:> [--compare DIR] [--journal-test] [--show]")?;
+            #[cfg(windows)]
+            {
+                let report = ntfs_check::run(letter.to_ascii_uppercase(), arg_value(rest, "--compare"), rest.iter().any(|a| a == "--journal-test"), rest.iter().any(|a| a == "--show"))?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = letter;
+                return Err("ntfs-check reads an NTFS volume on Windows".into());
+            }
+        }
         other => return Err(format!("unknown command {other}").into()),
     }
     Ok(())
+}
+
+/// `gy dev ntfs-check`: indexes a live NTFS volume from its MFT with the
+/// host's code (`gy-ntfs` `VolumeBuilder`), compares the result with a
+/// directory walk of one folder, and optionally follows the USN journal
+/// through a scripted series of changes in a scratch folder. Read-only
+/// except that scratch folder (created and removed in the temp directory,
+/// which must be on the volume). Paths are reported only with `--show`.
+#[cfg(windows)]
+mod ntfs_check {
+    use gy_catalog::{Catalog, EntryId};
+    use gy_ntfs::mft::MftReader;
+    use gy_ntfs::volume::{ApplyStats, VolumeBuilder, VolumeIndex};
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::time::Instant;
+
+    pub fn run(letter: char, compare: Option<String>, journal_test: bool, show: bool) -> Result<Value, Box<dyn std::error::Error>> {
+        let t = Instant::now();
+        let (file, access) = match gy_ntfs::win::open_volume_direct(letter) {
+            Ok(f) => (f, "direct (elevated)"),
+            Err(e) => match gy_ntfs::win::broker_open_volume(letter) {
+                Ok(f) => (f, "gy-service broker"),
+                Err(b) => return Err(format!("cannot open volume {letter}: directly: {e}; through the broker: {b}").into()),
+            },
+        };
+        eprintln!("volume {letter}: opened ({access})");
+        let journal = gy_ntfs::win::query_journal(&file)?;
+        let mut reader = MftReader::open(&file)?;
+        let records = reader.record_count();
+        let mut cat = Catalog::new();
+        let t_mft = Instant::now();
+        let mut b = VolumeBuilder::new(&mut cat, &format!("{letter}:"));
+        let summary = reader.for_each(|e| b.add(e))?;
+        let mut vi = b.finish();
+        vi.journal_id = journal.journal_id;
+        vi.next_usn = journal.next_usn;
+        let mft_ms = t_mft.elapsed().as_secs_f64() * 1e3;
+        let ids: Vec<EntryId> = cat.live_ids().collect();
+        let dirs = ids.iter().filter(|&&i| cat.is_dir(i)).count();
+        eprintln!("volume {letter}: {} entries ({dirs} folders) from {records} MFT records in {mft_ms:.0} ms", ids.len());
+        let mut report = json!({
+            "volume": format!("{letter}:"),
+            "access": access,
+            "journal": {"id": format!("{:#x}", journal.journal_id), "first_usn": journal.first_usn, "next_usn": journal.next_usn},
+            "mft": {
+                "records": records,
+                "scan": format!("{summary:?}"),
+                "entries": ids.len(),
+                "folders": dirs,
+                "files": ids.len() - dirs,
+                "documents": cat.doc_ids().count(),
+                "build_ms": mft_ms.round(),
+                "catalog_kib": cat.memory_bytes() / 1024,
+            },
+        });
+        let compare = compare.unwrap_or_else(|| format!("{letter}:\\Program Files"));
+        if Path::new(&compare).is_dir() {
+            report["compare"] = compare_walk(&cat, &compare, show);
+        } else {
+            report["compare"] = json!({"skipped": "no such folder"});
+        }
+        if journal_test {
+            report["journal_test"] = journal_test_run(letter, &file, &mut cat, &mut vi, show);
+        }
+        report["total_ms"] = json!((t.elapsed().as_secs_f64() * 1e3).round());
+        Ok(report)
+    }
+
+    /// Every file and folder below `root` by a directory walk (reparse
+    /// points not followed, unreadable folders skipped), against the rows
+    /// the MFT gave for the same paths.
+    fn compare_walk(cat: &Catalog, root: &str, show: bool) -> Value {
+        let t = Instant::now();
+        let Some(root_id) = cat.find_path(root) else { return json!({"error": "the folder is not in the MFT index"}) };
+        let mut from_mft: HashMap<String, (bool, u64)> = HashMap::new();
+        for id in cat.live_ids().filter(|&i| i != root_id && cat.is_within(i, root_id)) {
+            from_mft.insert(cat.path(id).to_lowercase(), (cat.is_dir(id), cat.size(id)));
+        }
+        let (mut walked, mut unreadable) = (0usize, 0usize);
+        let (mut matched, mut missing, mut size_diff, mut kind_diff) = (0usize, 0usize, 0usize, 0usize);
+        let mut examples: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut stack = vec![std::path::PathBuf::from(root)];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                unreadable += 1;
+                continue;
+            };
+            for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue; // junctions and symbolic links: not followed
+                }
+                walked += 1;
+                let p = e.path();
+                let key = p.to_string_lossy().to_lowercase();
+                let size = if ft.is_dir() { 0 } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
+                match from_mft.get(&key) {
+                    None => {
+                        missing += 1;
+                        if show && examples.len() < 20 {
+                            examples.push(format!("missing in the MFT index: {}", p.display()));
+                        }
+                    }
+                    Some(&(d, _)) if d != ft.is_dir() => kind_diff += 1,
+                    Some(&(false, s)) if s != size => {
+                        size_diff += 1;
+                        if show && examples.len() < 20 {
+                            examples.push(format!("size {s} in the MFT, {size} on disk: {}", p.display()));
+                        }
+                    }
+                    Some(_) => matched += 1,
+                }
+                seen.insert(key);
+                if ft.is_dir() {
+                    stack.push(p);
+                }
+            }
+        }
+        let extra = from_mft.keys().filter(|k| !seen.contains(*k)).count();
+        let mut v = json!({
+            "folder": if show { root.to_string() } else { "(hidden; --show)".into() },
+            "walked": walked,
+            "unreadable_folders": unreadable,
+            "matched": matched,
+            "missing_in_mft": missing,
+            "size_differs": size_diff,
+            "kind_differs": kind_diff,
+            "only_in_mft": extra,
+            "ms": (t.elapsed().as_secs_f64() * 1e3).round(),
+        });
+        if show {
+            v["examples"] = json!(examples);
+        }
+        v
+    }
+
+    /// Scripted changes in a scratch folder, each followed by reading the
+    /// journal and applying it as the host does; checks the index after
+    /// every step.
+    fn journal_test_run(letter: char, file: &std::fs::File, cat: &mut Catalog, vi: &mut VolumeIndex, show: bool) -> Value {
+        let temp = std::env::temp_dir();
+        if !temp.to_string_lossy().to_ascii_uppercase().starts_with(&format!("{letter}:")) {
+            return json!({"skipped": format!("the temp folder is not on {letter}:")});
+        }
+        let dir = temp.join(format!("gy-ntfs-check-{}", std::process::id()));
+        let path = |p: &Path| p.to_string_lossy().to_string();
+        let mut steps = Vec::new();
+        let mut stats = ApplyStats::default();
+        let mut buf = vec![0u8; 256 << 10];
+        let mut drain = |cat: &mut Catalog, vi: &mut VolumeIndex, stats: &mut ApplyStats| -> usize {
+            let mut n = 0;
+            // The journal is written asynchronously: read until it is quiet.
+            for _ in 0..20 {
+                let Ok((next, recs)) = gy_ntfs::win::read_journal(file, vi.journal_id, vi.next_usn, false, &mut buf) else { break };
+                if recs.is_empty() {
+                    if n > 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                for r in &recs {
+                    let _ = vi.apply(cat, r, stats);
+                }
+                n += recs.len();
+                vi.next_usn = vi.next_usn.max(next);
+            }
+            n
+        };
+        // Catch up with everything written since the MFT was read.
+        let backlog = drain(cat, vi, &mut stats);
+        let a = dir.join("probe.txt");
+        let b = dir.join("probe renamed.txt");
+        let sub = dir.join("sub");
+        let c = sub.join("probe renamed.txt");
+        let mut step = |name: &str, op: &dyn Fn() -> std::io::Result<()>, check: &dyn Fn(&Catalog) -> bool, cat: &mut Catalog, vi: &mut VolumeIndex| {
+            let t = Instant::now();
+            let res = op();
+            let n = drain(cat, vi, &mut stats);
+            let ok = res.is_ok() && check(cat);
+            steps.push(json!({"step": name, "ok": ok, "records": n, "ms": (t.elapsed().as_secs_f64() * 1e3).round(), "error": res.err().map(|e| e.to_string())}));
+        };
+        let exists = |p: &Path| {
+            let p = path(p);
+            move |cat: &Catalog| cat.find_path(&p).is_some_and(|i| cat.is_live(i))
+        };
+        let gone = |p: &Path| {
+            let p = path(p);
+            move |cat: &Catalog| cat.find_path(&p).is_none_or(|i| !cat.is_live(i))
+        };
+        let (d1, a1) = (dir.clone(), a.clone());
+        step("create folder and file", &move || std::fs::create_dir(&d1).and_then(|_| std::fs::write(&a1, b"budget probe")), &exists(&a), cat, vi);
+        let (a2, b2) = (a.clone(), b.clone());
+        let (ea, eb) = (gone(&a), exists(&b));
+        step("rename", &move || std::fs::rename(&a2, &b2), &move |c| ea(c) && eb(c), cat, vi);
+        let (s3, b3, c3) = (sub.clone(), b.clone(), c.clone());
+        let (eb3, ec3) = (gone(&b), exists(&c));
+        step("move into a new subfolder", &move || std::fs::create_dir(&s3).and_then(|_| std::fs::rename(&b3, &c3)), &move |c| eb3(c) && ec3(c), cat, vi);
+        let c4 = c.clone();
+        step("modify", &move || std::fs::write(&c4, b"budget probe, longer now"), &exists(&c), cat, vi);
+        let c5 = c.clone();
+        step("delete file", &move || std::fs::remove_file(&c5), &gone(&c), cat, vi);
+        let d6 = dir.clone();
+        step("delete folders", &move || std::fs::remove_dir_all(&d6), &gone(&dir), cat, vi);
+        let _ = std::fs::remove_dir_all(&dir);
+        let ok = steps.iter().all(|s| s["ok"] == true);
+        json!({
+            "scratch": if show { path(&dir) } else { "(hidden; --show)".into() },
+            "backlog_records": backlog,
+            "steps": steps,
+            "applied": {"created": stats.created, "deleted": stats.deleted, "renamed": stats.renamed, "updated": stats.updated},
+            "ok": ok,
+        })
+    }
 }

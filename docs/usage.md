@@ -190,6 +190,20 @@ overrides it. Search
 results, keys and the REST/MCP interfaces follow the reference's, so a
 client written for the reference only needs our URL and key.
 
+### Checking an NTFS volume
+
+`gy dev ntfs-check X: [--compare DIR] [--journal-test] [--show]` (Windows,
+from an elevated prompt or with `gy-service` installed) runs the volume
+source's own code on a live drive without a host: it reads the whole
+Master File Table into a catalog (`VolumeBuilder`), compares it with a
+directory walk of one folder (default `X:\Program Files`: names, kinds,
+sizes), and with `--journal-test` follows the USN journal through a
+scripted create / rename / move / modify / delete in a scratch folder in
+the temp directory (which must be on that volume), applying the records
+as the host does and checking the index after each step. It only reads
+the volume and writes that scratch folder; the JSON report holds counts
+and timings, and paths only with `--show`.
+
 ### Models and downloads
 
 Nothing large ships with the program; each piece is a pinned download,

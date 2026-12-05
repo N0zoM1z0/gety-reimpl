@@ -223,6 +223,7 @@ dependencies = [
  "gy-core",
  "gy-fs",
  "gy-host",
+ "gy-ntfs",
  "gy-runtime",
  "gy-search",
  "serde_json",
