@@ -17,6 +17,8 @@ dependencies = [
  "gy-catalog",
  "gy-core",
  "gy-fs",
+ "gy-host",
+ "gy-runtime",
  "gy-search",
  "serde_json",
 ]
@@ -74,6 +76,15 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "windows-sys",
+]
+
+[[package]]
+name = "gy-runtime"
+version = "0.1.0"
+dependencies = [
+ "gy-catalog",
+ "gy-host",
+ "serde_json",
 ]
 
 [[package]]

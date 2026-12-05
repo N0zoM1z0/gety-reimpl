@@ -1,4 +1,9 @@
-//! Assembling a host from the engine crates, and `gy serve`.
+//! Assembling a host from the engine crates.
+//!
+//! [`parts`] picks the extraction, full-text and semantic engines this
+//! build has; [`start`] opens a profile and brings up every front door
+//! (workers, watchers, CLI socket, REST/MCP server, host record). Both the
+//! desktop app and `gy serve` go through here.
 
 use gy_host::plug::{Extracted, Extractor};
 use gy_host::{Engine, Parts, Paths};
@@ -48,12 +53,12 @@ pub fn start(paths: Paths, api_port: Option<u16>, lan: bool) -> std::io::Result<
     Ok(engine)
 }
 
-pub fn serve(api_port: Option<u16>, lan: bool) -> Result<i32, Box<dyn std::error::Error>> {
-    let engine = start(Paths::default_location(), api_port, lan)?;
+/// Block until a `host.shutdown` request (or `request_stop`), then save
+/// and remove the host record.
+pub fn run_until_stopped(engine: &Arc<Engine>) {
     while !engine.stopping.load(Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     engine.stop();
     let _ = std::fs::remove_file(engine.paths.host_record());
-    Ok(0)
 }

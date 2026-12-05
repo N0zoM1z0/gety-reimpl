@@ -23,7 +23,6 @@
 
 mod dev;
 mod proxy;
-mod wire;
 
 use gy_host::Paths;
 use serde_json::{Value, json};
@@ -313,7 +312,11 @@ fn run(raw: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
                 None => println!("{v}"),
             })
         }
-        "serve" => wire::serve(a.num(&["--api-port"]).map(|p| p as u16), a.flag("--lan"))?,
+        "serve" => {
+            let engine = gy_runtime::start(Paths::default_location(), a.num(&["--api-port"]).map(|p| p as u16), a.flag("--lan"))?;
+            gy_runtime::run_until_stopped(&engine);
+            0
+        }
         "stop" => {
             let r = call(&a, "host.shutdown", json!({}))?;
             print(&a, &r, |_| println!("stopping"))
