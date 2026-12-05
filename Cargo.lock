@@ -28,6 +28,14 @@ name = "gy-core"
 version = "0.1.0"
 
 [[package]]
+name = "gy-embed"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gy-fs"
 version = "0.1.0"
 dependencies = [
