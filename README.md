@@ -39,7 +39,8 @@ inference and OCR, is OS-independent Rust, and the platform pieces
 | Binaries | ~284 MB installed | ~20 MB (app + CLI, stripped) + PDFium 8 MB on first use |
 | Models on disk | ~304 MB | ~151 MB (embedding 130 MB, OCR 21 MB), on first use |
 | Full-text index, 612 MB of real documents | 162–170 MB | 41 MB |
-| Title + content query, 100 k synthetic / real documents (p99) | not measured | 11–14 ms / 31 ms |
+| Search over REST, 20 k real documents, Windows (p50 / p99) | 131 / 509 ms | 21 / 52 ms |
+| Title + content query, 100 k synthetic / real documents (p99, Linux) | — | 11–14 ms / 31 ms |
 | Semantic query incl. embedding | not measured | 3–10 ms |
 | Embedding speed, same model | ONNX Runtime | 1.3–2× faster |
 | OCR models, one thread (detector 736×1312 / recogniser 48×320) | ONNX Runtime 670–720 / 35 ms | 360–420 / 31–34 ms |

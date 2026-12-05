@@ -13,9 +13,20 @@
 | Q4 embedding index build at start | 14,059 chunks in 626 ms | app log |
 | Synthetic oracle corpus (101 text documents, 165 chunks) indexed incl. embeddings | about a minute, not timed precisely (boost on) | `scripts/oracle-run.sh` |
 
-Query latency of the reference is to be measured through its REST API
-(the CLI adds a process start per query) once API keys are scripted in the
-oracle.
+Search latency against the reference (2026-12-05), both hosts on the
+Windows side over the same copy of the real-document corpus (20 184
+files, below), semantic search off on both, measured by one client
+(`gy-oracle http-bench`: `POST /api/v1/search` with the reference's body,
+one kept-alive connection, 27 queries, one warm-up round, two measured):
+
+| | p50 | p90 | p99 | mean |
+| --- | ---: | ---: | ---: | ---: |
+| Reference 0.8.0 (`gy-oracle bench`, AI indexing paused) | 131 ms | 373 ms | 509 ms | 183 ms |
+| gety-reimpl (`gy.exe serve`, OCR and semantic off) | 21 ms | 39 ms | 52 ms | 23 ms |
+
+Per query the reference is 2.5–36× slower (median 7×); phrases from the
+books cost it 370–470 ms. The machine had other work running (load
+average 7–8) during both runs.
 
 ## gety-reimpl
 

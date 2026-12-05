@@ -10,6 +10,8 @@
 //! gy-oracle run   --corpus <dir> --queries <file> [-n N] [--semantic on|off|both] [--match-scope S] [--work <dir>]
 //! gy-oracle serve [--work <dir>] [--for <seconds>]      # keep a host up for manual CLI use
 //! gy-oracle index --corpus <dir> [--work <dir>]        # full text only (AI indexing paused), then the on-disk size
+//! gy-oracle bench --corpus <dir> --queries <file> [--work <dir>] [--rounds N]  # index as above, then REST latency
+//! gy-oracle http-bench --endpoint URL --key KEY --queries <file> [...]          # REST latency of any host (httpbench.rs)
 //! ```
 //!
 //! `index` pauses AI indexing (semantic and OCR) before adding the corpus,
@@ -20,15 +22,38 @@
 
 #[cfg(windows)]
 mod host;
+mod httpbench;
+
+/// `http-bench` runs anywhere; everything else drives the Windows reference.
+fn http_bench_main(args: &[String]) -> ! {
+    match httpbench::parse(args).and_then(|o| httpbench::run(&o)) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("gy-oracle: {e}");
+            std::process::exit(1);
+        }
+    }
+}
 
 #[cfg(not(windows))]
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("http-bench") {
+        http_bench_main(&args[1..]);
+    }
     eprintln!("gy-oracle drives the Windows reference build; run gy-oracle.exe on Windows (or from WSL2).");
     std::process::exit(2);
 }
 
 #[cfg(windows)]
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("http-bench") {
+        http_bench_main(&args[1..]);
+    }
     if let Err(e) = win::main() {
         eprintln!("gy-oracle: {e}");
         std::process::exit(1);
@@ -100,6 +125,10 @@ mod win {
         extra: Vec<String>,
         timeout: Duration,
         serve_for: Option<Duration>,
+        rounds: usize,
+        warmup: usize,
+        max_requests: usize,
+        sample: Option<String>,
     }
 
     fn usage() -> io::Error {
@@ -107,7 +136,9 @@ mod win {
             "usage: gy-oracle run --corpus <dir> --queries <file> [-n N] [--semantic on|off|both] [--match-scope S] \
              [--work <dir>] [--gety <Gety.exe>] [--models-from <dir>] [--timeout <s>]\n       \
              gy-oracle serve [--work <dir>] [--for <seconds>]\n       \
-             gy-oracle index --corpus <dir> [--work <dir>] [--timeout <s>]",
+             gy-oracle index --corpus <dir> [--work <dir>] [--timeout <s>]\n       \
+             gy-oracle bench --corpus <dir> --queries <file> [--work <dir>] [--warmup N] [--rounds N] [--max-requests N] [--sample FILE] [--timeout <s>]\n       \
+             gy-oracle http-bench --endpoint URL --key KEY --queries <file> [--warmup N] [--rounds N] [--limit N] [--max-requests N]",
         )
     }
 
@@ -128,6 +159,10 @@ mod win {
             extra: Vec::new(),
             timeout: Duration::from_secs(1800),
             serve_for: None,
+            rounds: 2,
+            warmup: 1,
+            max_requests: 95,
+            sample: None,
         };
         let next = |name: &str, it: &mut dyn Iterator<Item = String>| {
             it.next().ok_or_else(|| io::Error::other(format!("{name} needs a value")))
@@ -154,6 +189,10 @@ mod win {
                 }
                 "--timeout" => o.timeout = Duration::from_secs(next(&a, &mut args)?.parse().map_err(|_| usage())?),
                 "--for" => o.serve_for = Some(Duration::from_secs(next(&a, &mut args)?.parse().map_err(|_| usage())?)),
+                "--rounds" => o.rounds = next(&a, &mut args)?.parse().map_err(|_| usage())?,
+                "--warmup" => o.warmup = next(&a, &mut args)?.parse().map_err(|_| usage())?,
+                "--max-requests" => o.max_requests = next(&a, &mut args)?.parse().map_err(|_| usage())?,
+                "--sample" => o.sample = Some(next(&a, &mut args)?),
                 _ => return Err(usage()),
             }
         }
@@ -163,10 +202,10 @@ mod win {
     pub fn main() -> io::Result<()> {
         let o = parse()?;
         match o.cmd.as_str() {
-            "run" | "serve" | "index" => {}
+            "run" | "serve" | "index" | "bench" => {}
             _ => return Err(usage()),
         }
-        if (o.cmd == "run" && (o.corpus.is_none() || o.queries.is_none())) || (o.cmd == "index" && o.corpus.is_none()) {
+        if (matches!(o.cmd.as_str(), "run" | "bench") && (o.corpus.is_none() || o.queries.is_none())) || (o.cmd == "index" && o.corpus.is_none()) {
             return Err(usage());
         }
         refuse_if_reference_running()?;
@@ -194,14 +233,40 @@ mod win {
         }
 
         let corpus = o.corpus.as_ref().unwrap();
-        if o.cmd == "index" {
+        if o.cmd == "index" || o.cmd == "bench" {
             cli.json(&["index", "pause"])?;
             let t = Instant::now();
             ensure_connector(&cli, corpus)?;
             wait_extracted(&cli, &host, o.timeout)?;
             eprintln!("gy-oracle: full text indexed in {:.1} s (AI indexing paused)", t.elapsed().as_secs_f64());
-            println!("status={}", cli.json(&["status"])?);
-            report_sizes(&data, &data)?;
+            if o.cmd == "index" {
+                println!("status={}", cli.json(&["status"])?);
+                report_sizes(&data, &data)?;
+                return Ok(());
+            }
+            let name = format!("gy-oracle-bench-{}", std::process::id());
+            let added = cli.json(&["api", "add", &name])?;
+            eprintln!("gy-oracle: api add answered {}", redact_key(&added));
+            // The reference answers {api_key, credential, endpoint: {rest_url, …}}.
+            let body = added.get("result").unwrap_or(&added);
+            let key = ["api_key", "key"].iter().find_map(|k| body.get(*k)).and_then(Value::as_str).map(String::from);
+            let key = key.ok_or_else(|| io::Error::other("api add returned no key"))?;
+            let endpoint = match &body["endpoint"] {
+                Value::String(s) => s.clone(),
+                e => e["rest_url"].as_str().unwrap_or("http://127.0.0.1:31226/api/v1").to_string(),
+            };
+            let bench = crate::httpbench::Opts {
+                endpoint,
+                key,
+                queries: crate::httpbench::read_queries(&o.queries.as_ref().unwrap().to_string_lossy())?,
+                warmup: o.warmup,
+                rounds: o.rounds,
+                limit: 20,
+                max_requests: o.max_requests,
+                sample: o.sample.clone(),
+            };
+            let v = crate::httpbench::run(&bench)?;
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             return Ok(());
         }
         ensure_connector(&cli, corpus)?;
@@ -415,6 +480,20 @@ mod win {
             }
             std::thread::sleep(Duration::from_secs(2));
         }
+    }
+
+    /// A CLI answer with any `key` value masked (for logs).
+    fn redact_key(v: &Value) -> String {
+        let mut v = v.clone();
+        for k in ["key", "api_key"] {
+            if let Some(x) = v.get_mut(k) {
+                *x = json!("…");
+            }
+            if let Some(x) = v.get_mut("result").and_then(|r| r.get_mut(k)) {
+                *x = json!("…");
+            }
+        }
+        v.to_string()
     }
 
     /// `size <bytes> <path relative to root>` for every file below `dir`.
