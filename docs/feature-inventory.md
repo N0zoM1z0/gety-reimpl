@@ -30,16 +30,16 @@ unlimited here.
 | **Interfaces** | `gety` CLI (search, doc, connector, status, index, config, workspace, api/mcp keys) | P4 | not started | CLI JSON diff |
 | | REST API `/api/v1` with API keys, LAN access option | P4 | not started | — |
 | | MCP server (Search, GetDoc, ListConnectors, ListWorkspaces) + stdio bridge | P4 | not started | — |
-| | Writing MCP client configurations (Claude Desktop, Cursor, VS Code, …) | P5 | not started | — |
+| | Writing MCP client configurations (Claude Desktop, Cursor, VS Code, …) | P5 | done for Claude Desktop, Cursor, VS Code (in-place, atomic, user entries kept) | `gy-app` integrations tests, app self-test |
 | | Data-sharing confirmation for API/MCP access | P4 | not started | — |
 | | Unlimited GUI, CLI and MCP searches *(free; limited in the reference)* | P4 | by design | — |
 | **Indexing control** | Pause (for a period / until resumed), resume, boost, battery saver, thread priority | P4 | not started | — |
 | | Status: files, pending extraction, deep extraction, semantic progress, errors | P4 | not started | — |
 | | Rebuild a connector, offline asset packages, moving the data directory | P5 | not started | — |
-| **Desktop** | Global hotkey, tray, single instance, search window, result list | P5 | not started | offscreen render |
-| | Document preview with highlights (text, Markdown, PDF, Office, spreadsheets, images) | P5 | not started | — |
-| | Open, reveal, copy file, drag out, system preview | P5 | not started | — |
-| | Light / dark themes, localisation (en, zh-CN) | P5 | not started | — |
+| **Desktop** | Global hotkey, tray, single instance, search window, result list | P5 | done (filters, snippets, strategy badges, paging) | `--screenshot`, app self-test on a private desktop |
+| | Document preview with highlights (text, Markdown, PDF, Office, spreadsheets, images) | P5 | extracted text with highlights for every type with text; images and system preview handlers not yet | app self-test |
+| | Open, reveal, copy file, drag out, system preview | P5 | open, reveal, copy path, copy file, Explorer context menu; drag out and system preview not yet | app self-test (recorded effects) |
+| | Light / dark themes, localisation (en, zh-CN) | P5 | themes follow Windows; English only | `--screenshot --dark` |
 | **Not implemented on purpose** | Account, login, subscription, monthly quotas | — | — | — |
 | | Telemetry (PostHog, event upload), Sentry crash reports, reporter | — | — | — |
 | | Auto-updater | — | — | — |

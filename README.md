@@ -49,6 +49,7 @@ documented, including its exact score fusion. See [ROADMAP.md](ROADMAP.md).
 ```text
 crates/
   core/      gy-core     shared types: document ids, doc types, match strategies, errors
+  app/       gy-app      gety-reimpl.exe: tray, hotkey, search window with preview, settings (Windows)
 oracle/                  gy-oracle: runs the reference host invisibly and drives its CLI
 tools/
   re/  assets/  oracle/  reverse-engineering helpers and the synthetic corpus (outputs stay in re-cache/)
@@ -61,6 +62,7 @@ The full crate plan is in [docs/architecture.md](docs/architecture.md).
 ## Documentation
 
 - [Roadmap](ROADMAP.md) — phases P0–P6 and their gates
+- [Usage](docs/usage.md) — the desktop app: keys, settings, connecting AI apps
 - [Architecture](docs/architecture.md) — process model, crates, data layout, performance levers
 - [Feature inventory](docs/feature-inventory.md) — parity matrix
 - [Binary inventory](docs/binary-inventory.md) — pinned reference build

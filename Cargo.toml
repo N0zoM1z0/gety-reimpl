@@ -20,6 +20,7 @@ members = [
     "crates/net",
     "crates/connect",
     "crates/infer",
+    "crates/app",
     "oracle",
 ]
 

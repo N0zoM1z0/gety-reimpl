@@ -61,7 +61,7 @@ gy-net       blocking HTTPS (rustls): redirects, env proxies, verified resumable
 gy-connect   custom connectors: manifests, Deno sandbox flags, own runner + SDK,
              GitHub/npm installers, version switching, poll scheduler             ✔ P6
 gy-cli       `gety`-compatible command line + stdio MCP bridge                     P4
-gy-app       Windows desktop shell                                                P5
+gy-app       Windows desktop shell: tray, hotkey, search window, preview, settings ✔ P5
 gy-oracle    differential harness against the reference (Windows)                 ✔ P0
 ```
 

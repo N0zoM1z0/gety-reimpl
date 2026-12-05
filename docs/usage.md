@@ -1,0 +1,115 @@
+# Usage
+
+gety-reimpl runs as one host process with three front ends: the desktop
+app (Windows), the `gy` command line (`gy --help`) and the REST/MCP
+server. The desktop app embeds the host, so `gy …` commands and MCP
+clients work while it runs; `gy serve` runs the same host without a UI.
+
+## Desktop app
+
+`gety-reimpl.exe` starts in the notification area; `gety-reimpl.exe --show`
+also opens the search window. Starting it again while it runs only brings
+the running instance's search window up (one instance per profile).
+
+**Tray menu** (right click; left click opens the search window): Open
+search · the indexing status (documents indexed, pending, semantic
+progress, errors) · Pause / Resume indexing · Add folder… · Settings… ·
+Open data folder · Quit.
+
+**Hotkey**: `general.hotkey` (default `Alt+Space`) shows the search window
+or hides it when it is in front. Accepted forms: `Alt+Space`,
+`Ctrl+Shift+F`, `Win+F1`, `CommandOrControl+Space`, a lone `F1`–`F24`.
+
+### Search window
+
+Type to search: results follow as you type (titles, full text and meaning,
+fused into one ranking). The filter row narrows by source, type (documents,
+PDF, Word, Excel, PowerPoint, Markdown, text, images) and update time (7
+days, 30 days, this year). A notice says when semantic search is still
+loading and results come from titles and full text only.
+
+| Key | Action |
+| --- | --- |
+| `↑` `↓` `PgUp` `PgDn` | Move the selection (more results load at the end of the list) |
+| `Enter` | Open the selected document |
+| `Ctrl+Enter` | Show it in Explorer |
+| `Ctrl+C` | Copy its path (with text selected in the query box: copy that text) |
+| `Ctrl+Shift+C` | Copy the file itself (paste into a folder or a mail) |
+| `Ctrl+P`, or `Space` in the list | Open / close the preview |
+| `Tab` | Move between the query box and the list (typing in the list continues the query) |
+| `Alt+1` `Alt+2` `Alt+3` | Open the source / type / time filter |
+| `Shift+F10`, menu key | Context menu of the selected document |
+| `F5` | Search again |
+| `Esc` | Clear the query; on an empty query, hide the window |
+
+Mouse: a click selects, a double click opens, a right click shows our
+actions above the Explorer context menu; clicking a title opens the
+preview (or the file, see *Clicking a result title* below). The window
+hides when it loses the focus.
+
+The **preview** (right side) shows the document's extracted text with the
+query terms highlighted, scrolled to the first match, under a header with
+title, path, type, size and update time and the buttons *Open* and *Show
+in folder*. Until a document's text is extracted, plain-text files
+(`.txt`, `.md`, `.html`, `.csv`, source code, …) are previewed from the
+file itself. Long documents show a 60,000-character window around the
+first match.
+
+### Settings
+
+*Settings…* (tray menu or the gear in the search window):
+
+- **Sources**: the indexed folders with their document counts; *Add
+  folder…*, *Remove* (the files stay on disk), *Rebuild*.
+- **Indexing**: OCR, semantic search, pause indexing.
+- **Search window**: the hotkey (applied at once) and what clicking a
+  result title does (`general.search_result_title_click_action`: show the
+  preview, or open the file).
+- **API and MCP keys**: create a key (shown once, with *Copy*), list and
+  remove keys; the REST and MCP addresses.
+- **Connect AI apps**: writes the gety-reimpl MCP server into
+  - Claude Desktop — `%APPDATA%\Claude\claude_desktop_config.json`,
+    `mcpServers.gety` running `gy.exe mcp-proxy --key …` (stdio bridge;
+    `gy.exe` must sit next to `gety-reimpl.exe`);
+  - Cursor — `%USERPROFILE%\.cursor\mcp.json`, `mcpServers.gety` with the
+    HTTP MCP `url` and an `Authorization` header;
+  - VS Code — `%APPDATA%\Code\User\mcp.json`, `servers.gety` with
+    `type: http`, `url` and `headers`.
+
+  Each connection gets its own MCP key (named after the app). The files are
+  edited in place: other entries and settings keep their values and order,
+  the write is atomic, and our entry carries `"_managedBy": "gety-reimpl"`.
+  A `gety` entry without that mark is the user's and is never overwritten
+  or removed; nothing is created for an app that is not installed. VS
+  Code's comments are dropped when the file is rewritten. Restart the app
+  after connecting.
+
+### Files and environment
+
+The profile is `%APPDATA%\gety-reimpl` (`GY_HOME` moves it,
+`GY_DATA_DIR` moves only the data folder); the app logs to
+`<profile>\logs\app.log`.
+
+| Variable | Effect |
+| --- | --- |
+| `GY_HOME` | Profile folder (also isolates the single-instance lock) |
+| `GY_APP_RENDER=hardware` | Draw with the GPU (default: software Direct2D, which keeps ~30 MB less resident) |
+| `GY_APP_TRACE=1` | Timing lines for show / paint / warm-up in the log |
+
+### Checks for developers
+
+Nothing below shows a window on the desktop:
+
+```bash
+gety-reimpl.exe --screenshot out.png --query "budget" [--dark] [--scale 1.5] \
+    [--width 1000 --height 620] [--no-preview] [--select N] [--type Markdown] [--results response.json]
+./scripts/app-check.sh            # screenshots into build/app/ + the self-test below
+cargo test --release --target x86_64-pc-windows-gnu -p gy-app --test hidden_selftest -- --nocapture
+```
+
+`--screenshot` renders the search window offscreen (WIC bitmap, no window)
+over the profile in `GY_HOME`. The self-test starts the app on a private,
+invisible desktop with temporary `GY_HOME`, `APPDATA` and `USERPROFILE`,
+drives the real windows with messages (no hotkey, no tray icon; file
+opens, Explorer and clipboard are recorded, not performed) and reports
+each check, the show latency and the memory use.
