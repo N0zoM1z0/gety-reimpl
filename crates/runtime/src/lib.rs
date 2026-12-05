@@ -5,6 +5,12 @@
 //! (workers, watchers, CLI socket, REST/MCP server, host record). Both the
 //! desktop app and `gy serve` go through here. Custom (Deno) connectors
 //! are attached with their scheduler (`gy-connect`).
+//!
+//! * [`models`] — pinned embedding and OCR models, downloaded on first use;
+//! * [`pdfium`] — the pinned PDFium build, fetched for the first PDF;
+//! * [`ocr`] — the deep pass for images and scanned PDF pages;
+//! * [`power`] — battery detection for the compute governor;
+//! * [`assets`] — offline packages of models and runtimes.
 
 pub mod assets;
 pub mod models;

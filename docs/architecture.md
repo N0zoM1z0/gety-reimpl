@@ -2,33 +2,36 @@
 
 gety-reimpl is one native host process plus thin front ends. Everything
 that indexes, extracts, ranks or answers queries is OS-independent Rust;
-platform code sits behind small traits so the same host runs on Windows
-first and macOS/Linux later.
+platform code (NTFS/USN, watchers, IPC, power, the desktop shell) sits
+behind small traits or `cfg` gates, so the host runs on Windows, Linux and
+macOS; the native desktop shell is Windows-only for now.
 
 ## Process model
 
 ```text
- ┌──────────────────────────────── gyd (user, unelevated) ─────────────────────────────┐
+ ┌──────────────── host: `gy serve` or the desktop app (user, unelevated) ─────────────┐
  │ host: settings · connectors · scheduler/compute governor · CLI/REST/MCP endpoints   │
  │   search: title (matcher) + content (fts) + semantic (vector) → fusion → snippets  │
  │   catalog (columnar doc table, folder tree) ◄── sources: folder walk + watcher,    │
  │                                                 NTFS MFT + USN, custom connectors  │
- │   extraction pipeline: fast text → deep (PDF layout, OCR) → chunks → embeddings    │
+ │   extraction: fast text → deep pass (OCR: images, scanned PDF pages) → embeddings  │
  │   inference: one shared int8 runtime for the embedding and OCR models             │
  └──────▲──────────────▲────────────────────▲────────────────────────▲───────────────┘
         │ local socket │ HTTP 127.0.0.1    │ stdio (spawned)        │ named pipe
-   gety CLI / UI    REST + MCP clients   custom connector runtime   gy-service (Windows, SYSTEM,
+   gy CLI / app     REST + MCP clients   custom connector runtime   gy-service (Windows, SYSTEM,
    (same protocol)  (+ stdio MCP bridge)                             read-only volume handles)
 ```
 
-- The desktop UI is a client of the host like the CLI, so a headless host
-  (server, other platforms) and a native shell share one code path. The
-  Windows shell is native (Win32 + Direct2D/DirectWrite, reusing
-  listary-reimpl's renderer); previews use the system's preview handlers or
-  the WebView2 PDF viewer only while a preview is open. Other platforms get
-  native shells or a host-served web UI later.
-- No WebView, no Deno, no ONNX Runtime and no download helper are loaded
-  unless the feature that needs them is in use.
+- The desktop app embeds the host in-process (`gy_runtime::start`) and
+  talks to it directly; the CLI, REST/MCP clients and the web UI reach the
+  same host through its endpoints, so a headless `gy serve` and the app
+  share one code path. The Windows shell is native (Win32 +
+  Direct2D/DirectWrite); its preview shows the extracted text with
+  highlights and images, and on request (F3) the system's preview handler
+  for the file type, run out of process. Other platforms use the
+  host-served web UI.
+- No WebView and no ONNX Runtime at all; Deno, PDFium and the models are
+  downloaded and loaded only when a feature needs them.
 
 ## Crates (`gy-` prefix)
 
@@ -52,7 +55,7 @@ gy-infer     pure-Rust ONNX inference (int8 BERT encoders, OCR det/rec),
 gy-embed     XLM-R tokenizer (HF parity), token text splitter, pooling            ✔ P3
 gy-vector    flat int8 vectors, exhaustive integer-dot-product scan               ✔ P3
 gy-semantic  embedding queue, pacing, model load/unload, semantic search          ✔ P3
-gy-ocr       PP-OCRv5 detection + recognition on gy-infer, image decoding          P6
+gy-ocr       PP-OCRv5 detection + recognition on gy-infer, image decoding        ✔ P6
 gy-host      the daemon: sources, queues, deep pass, governor, settings,
              search service, CLI socket, REST, MCP, web UI                        ✔ P4
 gy-runtime   assembles a host from the engine crates (extractor, full text,
@@ -61,6 +64,7 @@ gy-net       blocking HTTPS (rustls): redirects, env proxies, verified resumable
              downloads (connector packages, the Deno runtime, models)             ✔ P6
 gy-connect   custom connectors: manifests, Deno sandbox flags, own runner + SDK,
              GitHub/npm installers, version switching, poll scheduler             ✔ P6
+gy-integrate MCP client configuration writer (10 AI apps; JSON/JSONC, TOML, links) ✔ P5
 gy-cli       `gy`: `gety`-compatible command line, `serve`, stdio MCP bridge       ✔ P4
 gy-app       Windows desktop shell: tray, hotkey, search window, preview, settings ✔ P5
 gy-oracle    differential harness against the reference (Windows)                 ✔ P0
@@ -87,6 +91,6 @@ gy-oracle    differential harness against the reference (Windows)               
   dot-product scan.
 - Incremental work everywhere: USN/watchers feed changes; only changed
   documents are re-extracted and re-embedded.
-- Models load on first use and unload when idle; inference runs at low
-  priority, paced by the compute governor (battery, user activity, pause,
-  boost).
+- Models load on first use and unload when idle; OCR runs on one
+  background-priority thread and embeddings are paced, both held by the
+  compute governor (pause, battery saver) and sped up by boost.

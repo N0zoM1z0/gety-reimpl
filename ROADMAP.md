@@ -72,3 +72,41 @@ tool. Feature-level status lives in
 - [x] OCR on the shared inference layer (open PP-OCRv5 models, cross-platform, `gy-ocr`): images and scanned PDF pages in the deep pass; a 1080p screenshot takes ~1.2–1.8 s on one background thread.
 - [x] HWP 5 and HWPX, legacy Office, ODF, EPUB, RTF.
 - [x] Cross-platform host: inotify/polling watchers, Unix sockets, the web UI; the desktop shell is Windows-only for now.
+
+## Open work
+
+Measured gaps and unfinished items, roughly by value. Numbers come from the
+gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
+
+- **Search latency p99** (27 ms on 100 k documents, target 20 ms): the
+  proximity re-rank reads and re-tokenises up to 200 candidates for
+  multi-word queries (`crates/runtime/src/lib.rs`, `Fts::search`). Options:
+  positional postings for the query terms only, a smaller re-rank window,
+  or an early exit once the bonus bound cannot change the visible page.
+  `GY_TRACE=1` prints per-stage timings.
+- **Lexical order** (26/41 identical): the rest are title ties the
+  reference breaks arbitrarily per process (not reproducible) and
+  three-term content weights the BM25 probe does not pin down
+  (`tools/oracle/probe_bm25.py`, 11/13 lists). Needs more probes with
+  fresh oracle profiles.
+- **OCR speed** (1080p screenshot 1.2–1.8 s): recognition dominates
+  (~40–55 ms per crop on one thread). In `gy-infer`: the final 18 385-class
+  MatMul + Softmax (~15 %) — greedy CTC needs only the arg-max and its
+  probability, so the softmax over all classes can be skipped; element-wise
+  chains (~23 %); small-channel convolutions.
+- **NTFS volume sources live**: the MFT/USN path is unit-tested on an
+  `mkntfs` image but has not run on a real volume (needs elevation or the
+  `gy-service` broker).
+- **MCP client integrations**: Grok Build, Cherry Studio, WorkBuddy, Kimi
+  Code, DeepSeek Harness, OpenClaw and Hermes Agent (the reference supports
+  them; locations and hints in `03-interfaces.md`, exact entry formats
+  unconfirmed). MCP compatibility has not been checked with the
+  reference's own `mcp-proxy.exe` against our server.
+- **Semantic parity** stops at float noise (document sets Jaccard 0.94);
+  nothing further is expected without bit-matching ONNX Runtime.
+- **Previews**: a PDF viewer (the reference uses WebView2), multi-file
+  drag out; PDF layout blocks (page/text/image boxes) are not extracted.
+- **Other platforms**: no native desktop shell outside Windows (the host
+  and its web UI run everywhere); `gy-infer` has no NEON kernels.
+- **Index size** against the reference database on the same corpus is not
+  measured.

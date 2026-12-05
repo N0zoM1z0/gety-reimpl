@@ -18,6 +18,9 @@ nothing may appear on the user's screen.
 | [`tools/oracle/decompose.py`](../../tools/oracle/decompose.py) | Recovers the title, content and semantic rankings from recorded fused scores |
 | [`tools/oracle/compare_title.py`](../../tools/oracle/compare_title.py) | Tie-aware comparison of our title ranking (`gy dev batch-title`) with the reference's |
 | [`tools/oracle/probe_filter.py`](../../tools/oracle/probe_filter.py) + [`indexed_titles.py`](../../tools/oracle/indexed_titles.py) | Probe corpus for the built-in file filters; lists what a profile indexed (no searches spent) |
+| [`tools/oracle/probe_bm25.py`](../../tools/oracle/probe_bm25.py) | Controlled corpus and queries for content ranking (BM25 and the proximity bonus) |
+| [`tools/oracle/probe_semantic.py`](../../tools/oracle/probe_semantic.py) | Infers the semantic scoring rule and cut-off from an oracle profile's stored vectors |
+| [`tools/oracle/compare.py`](../../tools/oracle/compare.py) + [`scripts/ours-run.sh`](../../scripts/ours-run.sh) | Records our host's answers to the same queries and compares sets, order, scores, strategies and snippets with the reference's |
 
 ### Running the reference invisibly
 

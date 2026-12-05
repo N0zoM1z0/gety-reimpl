@@ -6,7 +6,14 @@
 //! source reports ([`Change`]) is applied at once: removals drop the
 //! document from the indexes before its row can be reused, new and
 //! modified documents are queued for extraction. Extraction runs on worker
-//! threads without holding the catalog lock while a file is read.
+//! threads without holding the catalog lock while a file is read; types
+//! with a deep pass (OCR) then wait as `AwaitingDeep` for one
+//! background-priority worker that holds while AI work is paused.
+//!
+//! Locking rule: never take `catalog` (a std `RwLock`, which prefers
+//! writers) while already holding it — a second read queued behind a
+//! waiting writer deadlocks. Helpers that need the catalog take the
+//! caller's guard (`source_in`).
 
 use crate::keys::KeyStore;
 use crate::paths::Paths;
@@ -698,10 +705,10 @@ impl Engine {
         }
     }
 
-    /// Spawn `n` extraction workers and the housekeeping thread.
     /// Start the background machinery: reconcile the sources with the disk
-    /// (on its own thread, so the front doors open at once), then `n`
-    /// extraction workers and housekeeping.
+    /// (on its own thread, so the front doors open at once), `n` extraction
+    /// workers, the deep-pass (OCR) worker, the source scheduler and
+    /// housekeeping.
     pub fn start_workers(self: &Arc<Self>, n: usize) {
         let e = self.clone();
         std::thread::Builder::new()

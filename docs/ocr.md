@@ -25,6 +25,12 @@ let text = gy_ocr::text_of(&lines);                              // rows joined 
   below; `Ocr::detect` returns boxes only; `Ocr::release_buffers` drops
   retained scratch memory.
 
+In the host, `gy-runtime` (`crates/runtime/src/ocr.rs`) runs it in the
+deep extraction pass: images, and the pages of PDFs without a text layer
+(rendered through PDFium at 150 DPI), on one background-priority thread;
+the pinned models are downloaded into `<data>/models/pp-ocrv5-mobile-*`
+on first use and released after five idle minutes.
+
 Models (not in the repository): `PP-OCRv5_mobile_det/inference.onnx` and
 `PP-OCRv5_mobile_rec/inference.onnx` + `inference.yml` (the character
 dictionary is `PostProcess.character_dict`, 18 383 entries; the model has
@@ -185,9 +191,9 @@ recognition run — the places where gy-infer could still gain.
 - Lines wider than 3200 px at 48 px height (≈ 67:1) are squeezed.
 - Long images cost time in proportion to their text; the 8 MP detection
   budget shrinks extremely long captures.
-- gy-infer's PP-OCRv5 detector panics on 32-px-wide inputs (a depthwise
-  convolution over a 1-px map); detector inputs are at least 64 px per
-  side, and any panic inside the engine is caught and returned as
-  `Error::Internal`.
+- gy-infer's depthwise convolution used to panic on maps narrower than
+  their padding (32-px-wide detector inputs); that is fixed in gy-infer,
+  but detector inputs are still kept at 64 px or more per side, and any
+  panic inside the engine is caught and returned as `Error::Internal`.
 - AVIF/HEIF images are rejected (no pure-Rust decoder in the dependency
   set).

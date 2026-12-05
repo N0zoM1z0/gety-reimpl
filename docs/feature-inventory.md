@@ -8,7 +8,7 @@ unlimited here.
 | Area | Feature | Phase | Status | Verified by |
 | --- | --- | --- | --- | --- |
 | **Sources** | Folder connectors: walk, change watching, update strategy (automatic / scheduled) | P1 | done: watched (automatic) or scheduled (manual / interval / daily, `gy connector configure <id> --schedule …`), start-up reconciliation | `gy-fs` tests, `gy-host` tests |
-| | NTFS volume connectors: MFT enumeration, USN journal, elevated helper | P1 | ported (documents + folders only, change events) | `gy-ntfs` tests, mkntfs image |
+| | NTFS volume connectors: MFT enumeration, USN journal, elevated helper | P1 | ported (documents + folders only, change events); a drive root added as a source uses it, falling back to a folder walk without volume access; not yet exercised live on a real volume (needs elevation or the `gy-service` broker) | `gy-ntfs` tests, mkntfs image |
 | | Filters: hidden/system/temp, file-name and path globs, excluded extensions and groups, excluded folders | P1 | done (built-ins measured) | probe corpus 170/170 |
 | | File-type policies (built-in registry, enabled/ocr/semantic per type) | P1 | done; changing a policy reconciles the sources and the deep queue | `filetype` tests, `gy-host` tests |
 | | Custom connectors (Deno runtime, wire protocol 0.2.0, permission sandbox, GitHub/npm install, updates) | P6 | done: pinned Deno 2.8.1 downloaded on demand, own runner/SDK, sandbox flags, local/GitHub/npm installs, outdated/update with resyncs, scheduler; published `@gety-connectors/*` packages run unchanged | `gy-connect` tests (sample connector, fake GitHub/npm) |
@@ -24,7 +24,7 @@ unlimited here.
 | | Snippets (≤ 2) with UTF-16 highlight ranges | P2 | done | oracle: highlighted words agree for 34/41 queries |
 | | Semantic search: chunking, embeddings, vector index | P3 | done; default model multilingual-e5-small, or the reference's installed model read in place | with the reference model: chunk vectors cosine 0.9976 median vs the reference's, semantic sets Jaccard 0.94, semantic top-10 overlap 96 % |
 | | Weighted reciprocal-rank fusion (2.0 / 1.0 / 0.7), `matched_strategies` | P2–P3 | done | 72/72 lists; strategies 41/41 lexical, 34/41 semantic |
-| | Filters: connector, extension, match scope, update time, folder; sort by update time; pagination | P2 | done | oracle (`--match-scope` runs), `gy-host` tests |
+| | Filters: connector, extension, match scope, update time, folder; sort by update time; pagination | P2 | done | `gy-host` tests (scopes, workspaces, time filters, sorting) |
 | | Workspaces (saved filter sets), pinned folder filters | P4 | done | `gy-host` tests |
 | | Facets (connector, extension, time) | P4 | done (`facets: true` on a search) | `gy-host` tests |
 | **Interfaces** | `gety` CLI (search, doc, connector, status, index, config, workspace, api/mcp keys) | P4 | done (`gy`, same commands and JSON) | oracle comparison reads both outputs the same way |

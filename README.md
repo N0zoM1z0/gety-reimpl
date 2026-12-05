@@ -27,9 +27,10 @@ binaries and keeps ~304 MB of models on disk.
 gety-reimpl keeps the same pipeline — title, full-text and semantic
 retrieval fused into one ranking — in one native host process with its own
 compact index formats, memory-mapped int8 models and nothing loaded that a
-feature in use does not need. It is designed to be cross-platform: the core
-is OS-independent and platform pieces (NTFS/USN, watchers, IPC, OCR
-backends, the desktop shell) sit behind traits.
+feature in use does not need. It is cross-platform: the core, including
+inference and OCR, is OS-independent Rust, and the platform pieces
+(NTFS/USN, watchers, IPC, power, the desktop shell) sit behind traits or
+`cfg` gates.
 
 | | Reference 0.8.0 | gety-reimpl |
 | --- | ---: | ---: |
@@ -76,6 +77,7 @@ crates/
   fts/       gy-fts       full-text index (segments, zstd store, BM25, snippets)
   search/    gy-search    title path, scopes, score fusion
   infer/     gy-infer     pure-Rust ONNX inference (int8 encoders, OCR models)
+  ocr/       gy-ocr       image decoding and PP-OCRv5 text detection + recognition
   embed/     gy-embed     XLM-R tokenizer, text splitter, pooling
   vector/    gy-vector    int8 vector store
   semantic/  gy-semantic  embedding queue and semantic search
@@ -83,6 +85,7 @@ crates/
   runtime/   gy-runtime   assembles a host from the engines; models, PDFium, power
   net/       gy-net       HTTPS and verified resumable downloads
   connect/   gy-connect   custom (Deno) connectors
+  integrate/ gy-integrate MCP client configuration writer (10 AI apps)
   cli/       gy-cli       `gy`: gety-compatible CLI, `serve`, MCP stdio bridge
   app/       gy-app       gety-reimpl.exe: tray, hotkey, search window with preview, settings (Windows)
 oracle/                   gy-oracle: runs the reference host invisibly and drives its CLI
@@ -93,9 +96,11 @@ docs/                     architecture, usage, inference, feature inventory, RE 
 
 ## Documentation
 
+- [AGENTS.md](AGENTS.md) — working on this repository: rules, workflow, open work
 - [Roadmap](ROADMAP.md) — phases P0–P6 and their gates
 - [Usage](docs/usage.md) — the desktop app, `gy serve` and the CLI, connecting AI apps
 - [Inference](docs/inference.md) — the ONNX engine: operators, kernels, parity with ONNX Runtime
+- [OCR](docs/ocr.md) — the OCR pipeline, parameters, accuracy and speed
 - [Architecture](docs/architecture.md) — process model, crates, data layout, performance levers
 - [Feature inventory](docs/feature-inventory.md) — parity matrix
 - [Binary inventory](docs/binary-inventory.md) — pinned reference build
@@ -105,7 +110,8 @@ docs/                     architecture, usage, inference, feature inventory, RE 
 ## Build
 
 ```bash
-cargo test --workspace                                   # OS-independent crates, any host
+cargo test --workspace --exclude gy-infer                # everything but the model parity tests (debug)
+cargo test --release -p gy-infer -p gy-ocr               # model tests (skip when models/fixtures are absent)
 cargo build --release --target x86_64-pc-windows-gnu     # Windows binaries from WSL2
 ./scripts/oracle-run.sh                                  # reference results on the synthetic corpus
 ./scripts/ours-run.sh [--semantic]                       # our results on the same corpus

@@ -43,6 +43,9 @@ counterpart of Windows private bytes).
 | Host with the embedding model loaded | 82 MB RSS, 53 MB anonymous |
 | Embedding throughput vs ONNX Runtime, reference model (`docs/inference.md`) | 1.3–2× faster |
 | Desktop app idle (Windows, private bytes; `gy-app` self-test) | 12–17 MB |
+| OCR, 1920×1080 screenshot (23 lines), 1 / 2 threads (`docs/ocr.md`) | 1.82 s / 1.24 s |
+| OCR, A4 page at 150 DPI, 1 / 2 threads | 1.43 s / 0.89 s |
+| OCR peak memory (models ~95 MB + one page or screenshot) | 280–320 MB, released when idle |
 
 The synthetic corpus is a hard case for the proximity re-rank: its
 common words occur in nearly every document, so all 200 candidates of a
