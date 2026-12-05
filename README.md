@@ -34,17 +34,21 @@ inference and OCR, is OS-independent Rust, and the platform pieces
 
 | | Reference 0.8.0 | gety-reimpl |
 | --- | ---: | ---: |
-| Host private memory, idle | ~569 MB (13 k documents) | 12–19 MB (100 k documents) |
-| Desktop app, idle | WebView2 app | 12–17 MB |
-| Title + content query, 100 k documents | not measured | p50 10.5 ms, p99 27 ms |
+| Host private memory, idle | ~569 MB (13 k documents, models loaded) | 12–19 MB (100 k documents); 53 MB with the embedding model loaded |
+| Desktop app, idle | WebView2 app (not measured) | 12–19 MB |
+| Binaries | ~284 MB installed | ~20 MB (app + CLI, stripped) + PDFium 8 MB on first use |
+| Models on disk | ~304 MB | ~151 MB (embedding 130 MB, OCR 21 MB), on first use |
+| Full-text index, 612 MB of real documents | 162–170 MB | 41 MB |
+| Title + content query, 100 k synthetic / real documents (p99) | not measured | 11–14 ms / 31 ms |
 | Semantic query incl. embedding | not measured | 3–10 ms |
 | Embedding speed, same model | ONNX Runtime | 1.3–2× faster |
+| OCR models, one thread (detector 736×1312 / recogniser 48×320) | ONNX Runtime 670–720 / 35 ms | 360–420 / 31–34 ms |
 
 Details and conditions: [docs/performance-baseline.md](docs/performance-baseline.md).
 
 ## Status
 
-P0–P6 are done (a few desktop-app items remain); see
+P0–P6 are done; see
 [ROADMAP.md](ROADMAP.md) for each phase's gate and the honest results.
 Against the reference on the synthetic oracle corpus:
 
