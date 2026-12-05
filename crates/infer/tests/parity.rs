@@ -116,12 +116,12 @@ fn suite(env: &str, default: PathBuf, cases: &str, check: Check) {
 
 #[test]
 fn gety_embed_v0() {
-    suite("GY_TEST_GETY_EMBED", PathBuf::from(GETY_EMBED_DEFAULT), "gety-embed", QUANTIZED);
+    suite("GY_TEST_GETY_EMBED", gety_embed_default(), "gety-embed", QUANTIZED);
 }
 
 #[test]
 fn gety_embed_v0_external_data() {
-    let default = PathBuf::from(GETY_EMBED_DEFAULT).with_extension("onnx.mapped").join("model_uint8.onnx");
+    let default = gety_embed_default().with_extension("onnx.mapped").join("model_uint8.onnx");
     suite("GY_TEST_GETY_EMBED_MAPPED", default, "gety-embed", QUANTIZED);
 }
 

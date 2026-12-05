@@ -12,7 +12,7 @@
 mod common;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use common::*;
 use gy_infer::{Model, Options, Tensor};
@@ -108,7 +108,7 @@ fn trace_suite(env: &str, default: PathBuf, suite: &str) {
 
 #[test]
 fn gety_embed_v0_steps() {
-    trace_suite("GY_TEST_GETY_EMBED", Path::new(GETY_EMBED_DEFAULT).to_path_buf(), "gety-embed-trace");
+    trace_suite("GY_TEST_GETY_EMBED", gety_embed_default(), "gety-embed-trace");
 }
 
 #[test]

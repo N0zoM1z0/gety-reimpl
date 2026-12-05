@@ -47,7 +47,28 @@ pub fn model_path(env: &str, default: &Path) -> Option<PathBuf> {
     }
 }
 
-pub const GETY_EMBED_DEFAULT: &str = "/mnt/c/Users/USER/AppData/Roaming/ai.gety/data/models/gety-ai/gety-embed-v0/424f41cb36776481b7e2c9f619ca7ce5d5351fe0/onnx/model_uint8.onnx";
+/// The reference's installed embedding model (read in place): the first
+/// `ai.gety/data/models/gety-ai/gety-embed-v0/<revision>/onnx/model_uint8.onnx`
+/// under `%APPDATA%`, or under any Windows user's roaming folder seen from
+/// WSL. Tests skip when it is absent (`GY_TEST_GETY_EMBED` overrides).
+pub fn gety_embed_default() -> PathBuf {
+    let tail = Path::new("ai.gety/data/models/gety-ai/gety-embed-v0");
+    let mut roots: Vec<PathBuf> = std::env::var_os("APPDATA").map(PathBuf::from).into_iter().collect();
+    if let Ok(users) = std::fs::read_dir("/mnt/c/Users") {
+        roots.extend(users.flatten().map(|u| u.path().join("AppData/Roaming")));
+    }
+    for root in roots {
+        if let Ok(revs) = std::fs::read_dir(root.join(tail)) {
+            for rev in revs.flatten() {
+                let m = rev.path().join("onnx/model_uint8.onnx");
+                if m.is_file() {
+                    return m;
+                }
+            }
+        }
+    }
+    PathBuf::from("gety-embed-v0/onnx/model_uint8.onnx")
+}
 
 pub fn models_dir() -> PathBuf {
     workspace_root().join("re-cache/models")
