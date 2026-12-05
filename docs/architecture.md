@@ -45,8 +45,8 @@ gy-text      normalisation (case, diacritics, scripts), tokenizer (CJK aware),
 gy-extract   text extraction: plain text + encodings, Markdown, HTML→Markdown,
              DOCX/PPTX/XLSX/ODF (zip + XML), PDF (PDFium, loaded dynamically),
              HWP; Windows IFilter only as an optional fallback                    P2
-gy-fts       full-text index: immutable segments + delete bitmaps + merges,
-             block-compressed postings with positions, zstd document store        P2
+gy-fts       full-text index: memory-mapped immutable segments, tombstones in an
+             atomic manifest, merges, zstd document store, BM25, snippets          ✔ P2
 gy-infer     int8 transformer inference (BERT encoder; OCR det/rec), memory-mapped
              weights, SIMD kernels; optional ONNX Runtime backend for parity      P3
 gy-embed     XLM-R SentencePiece tokenizer, token text splitter, pooling          P3
@@ -66,7 +66,7 @@ gy-oracle    differential harness against the reference (Windows)               
 | Data | Reference | gety-reimpl |
 | --- | --- | --- |
 | Documents and titles | SQLite table per connector, hydrated into memory at start | Columnar table (≈25 bytes + name per row, as in listary-reimpl), snapshot + append-only journal, loaded with a few large reads |
-| Full text | Plain `content` column + FTS5 (contentless) | zstd-compressed document store (shared dictionary) + own segment index; snippets rebuilt from the stored text |
+| Full text | Plain `content` column + FTS5 (contentless) | `gy-fts`: immutable memory-mapped segment files (zstd-3 document store in ~64 KiB blocks, front-coded term dictionary, varint doc-gap + tf postings without positions, stored unions for heavy 1–3 character prefixes, per-document keys and token counts) listed with their tombstones in a `MANIFEST` replaced atomically per commit; an in-memory write buffer, logarithmic merges; snippets rebuilt from the stored text. ≈ 14 % of the text for postings + dictionaries |
 | Embeddings | int8 BLOB per chunk in SQLite + Q4 copy in memory | One flat file of int8 vectors (memory-mapped) + a compact coarse code for the first pass |
 | Queues | SQLite tables | Derived from per-document extraction state in the catalog; no separate queue store |
 | Settings, connectors, workspaces | JSON + SQLite rows | JSON files written atomically |

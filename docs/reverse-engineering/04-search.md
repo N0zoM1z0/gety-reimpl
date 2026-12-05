@@ -134,7 +134,8 @@ tokenizer registered with apsw; terms and per-document sizes only):
   document sets.
 - **Ranking:** FTS5 BM25 (k1 1.2, b 0.75, FTS5's clamped idf) with the
   document length in tokens reproduces every single-term content ranking
-  and 25 of 33 multi-term ones (99.2 % of pairwise orders); the rest
+  and 9 of 17 multi-term ones — 25 of the 33 non-empty lexical lists, 99.2 % of
+  pairwise orders (`crates/fts/tests/parity.rs`); the rest
   differs slightly in how terms are weighted against each other
   (the reference also registers `bm25_v2` and `min_interval_rank`
   auxiliary functions; a proximity bonus did not explain the remainder).
