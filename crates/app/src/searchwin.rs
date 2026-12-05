@@ -292,14 +292,14 @@ enum Act {
     Open(String),
     Reveal(String),
     CopyPath(String),
-    CopyFile(String),
+    CopyFile(Vec<String>),
     Menu(Hit, POINT),
     Filter(usize),
     Settings,
     /// Open (or close) the system preview of the selected result.
     SysPreview,
-    /// Drag the file out.
-    Drag(String),
+    /// Drag the files out.
+    Drag(Vec<String>),
 }
 
 /// The system preview of the pane.
@@ -392,6 +392,12 @@ pub struct SearchWin {
     pdf_pages: Vec<CachedPage>,
     /// Pages of the current PDF preview asked of the page worker.
     pdf_requested: Vec<usize>,
+    /// Horizontal scroll of a PDF preview zoomed wider than the pane.
+    preview_hscroll: f32,
+    /// Results marked with Ctrl/Shift+click (sorted; empty: just the
+    /// selected one), and where a Shift range starts.
+    marked: Vec<usize>,
+    anchor: usize,
     sys: Sys,
     /// Row, x and y of a left-button press that may become a drag.
     drag_from: Option<(usize, f32, f32)>,
@@ -616,6 +622,8 @@ impl SearchWin {
                 self.semantic = page.semantic;
                 self.ms = reply.ms;
                 self.error = None;
+                self.marked.clear();
+                self.anchor = 0;
                 self.selected = 0;
                 self.scroll = 0;
                 self.shown_seq = reply.seq;
@@ -655,7 +663,25 @@ impl SearchWin {
             return;
         }
         let n = self.hits.len() as isize;
+        self.unmark();
         self.select((self.selected as isize + delta).clamp(0, n - 1) as usize);
+        self.anchor = self.selected;
+    }
+
+    /// Forget the Ctrl/Shift+click marks.
+    fn unmark(&mut self) {
+        if !self.marked.is_empty() {
+            self.marked.clear();
+            self.invalidate();
+        }
+    }
+
+    /// Paths of the marked results, or of the selected one.
+    fn marked_paths(&self) -> Vec<String> {
+        if self.marked.is_empty() {
+            return self.selected_hit().map(|h| vec![h.path.clone()]).unwrap_or_default();
+        }
+        self.marked.iter().filter_map(|&i| self.hits.get(i)).filter(|h| !h.is_folder() || !h.path.is_empty()).map(|h| h.path.clone()).collect()
     }
 
     fn page_rows(&self) -> isize {
@@ -713,6 +739,7 @@ impl SearchWin {
             return;
         }
         self.preview_scroll = state.doc().map_or(0.0, |d| render::initial_scroll(&self.geo(), d));
+        self.preview_hscroll = 0.0;
         self.preview = state;
         self.invalidate();
     }
@@ -801,6 +828,51 @@ impl SearchWin {
         self.pdf_requested.clear();
         self.backend.pages_latest.fetch_add(1, Ordering::SeqCst);
         self.backend.pages.lock().unwrap().clear();
+    }
+
+    /// Zoom a PDF preview to the next step up or down (`None`: back to
+    /// 100 %), keeping the middle of the view where it was.
+    fn zoom_pdf(&mut self, up: Option<bool>) {
+        let geo = self.geo();
+        let PreviewState::Ready(doc) = &mut self.preview else { return };
+        let Some(pdf) = &doc.pdf else { return };
+        let z = up.map_or(1.0, |u| render::PdfLayout::next_zoom(pdf.zoom, u));
+        if (z - pdf.zoom).abs() < 1e-3 {
+            return;
+        }
+        let bh = geo.preview_body(doc.note.is_some(), doc.image_h(geo.s)).map_or(0.0, |b| b.bottom - b.top);
+        let bw = pdf.fit_width;
+        let (old_h, old_w) = (doc.height.max(1.0), pdf.content_width());
+        let new = pdf.zoomed(z);
+        let (new_h, new_w) = (new.height(), new.content_width());
+        // Keep the point at the middle of the view in the middle.
+        let cy = (self.preview_scroll + bh / 2.0) * new_h / old_h;
+        let cx = (self.preview_hscroll + bw / 2.0) * new_w / old_w;
+        doc.height = new_h;
+        doc.pdf = Some(new);
+        self.preview_scroll = (cy - bh / 2.0).clamp(0.0, (new_h - bh).max(0.0));
+        self.preview_hscroll = (cx - bw / 2.0).clamp(0.0, (new_w - bw).max(0.0));
+        // Pages are rendered again at the new size.
+        self.clear_pdf();
+        self.invalidate();
+    }
+
+    /// Show the top of the page `delta` pages from the one in view.
+    fn turn_pdf_page(&mut self, delta: isize) {
+        let geo = self.geo();
+        let Some(doc) = self.preview.doc() else { return };
+        let Some(pdf) = &doc.pdf else { return };
+        let bh = geo.preview_body(doc.note.is_some(), doc.image_h(geo.s)).map_or(0.0, |b| b.bottom - b.top);
+        let cur = pdf.page_at(self.preview_scroll + bh / 3.0);
+        let to = (cur as isize + delta).clamp(0, pdf.pages.len() as isize - 1) as usize;
+        let gap = (render::PDF_GAP * geo.s).round();
+        self.preview_scroll = (pdf.pages[to].1 - gap).clamp(0.0, (doc.height - bh).max(0.0));
+        self.invalidate();
+    }
+
+    /// Whether the preview shows a PDF's pages.
+    fn pdf_shown(&self) -> bool {
+        self.preview_open && matches!(self.sys, Sys::Off) && self.preview.doc().is_some_and(|d| d.pdf.is_some())
     }
 
     /// Bitmaps of the rendered PDF pages for `rt`: made once per page for
@@ -1138,6 +1210,8 @@ impl SearchWin {
                 preview: self.preview_open.then_some((&self.preview, self.preview_scroll)),
                 image: image.as_ref(),
                 pdf_pages: &pdf_pages,
+                preview_hscroll: self.preview_hscroll,
+                marked: &self.marked,
                 sys: self.sys.view(),
                 now,
                 offset_secs: gy_host::local_offset_secs(now),
@@ -1267,7 +1341,13 @@ impl SearchWin {
         let shift = mods & KEY_SHIFT != 0;
         let alt = mods & KEY_ALT != 0;
         let path = |s: &SearchWin| s.selected_hit().map(|h| h.path.clone());
+        let pdf = self.pdf_shown();
         match VIRTUAL_KEY(vk) {
+            VK_PRIOR if ctrl && pdf => self.turn_pdf_page(-1),
+            VK_NEXT if ctrl && pdf => self.turn_pdf_page(1),
+            VK_OEM_PLUS | VK_ADD if ctrl && pdf => self.zoom_pdf(Some(true)),
+            VK_OEM_MINUS | VK_SUBTRACT if ctrl && pdf => self.zoom_pdf(Some(false)),
+            _ if ctrl && pdf && (vk == b'0' as u16 || vk == VK_NUMPAD0.0) => self.zoom_pdf(None),
             VK_UP => self.move_selection(-1),
             VK_DOWN => self.move_selection(1),
             VK_PRIOR => self.move_selection(-self.page_rows()),
@@ -1310,7 +1390,8 @@ impl SearchWin {
             VK_F10 if shift => return self.selected_hit().cloned().map(|h| Act::Menu(h, self.selected_row_point())),
             _ if ctrl && vk == b'C' as u16 => {
                 if shift {
-                    return path(self).map(Act::CopyFile);
+                    let paths = self.marked_paths();
+                    return (!paths.is_empty()).then_some(Act::CopyFile(paths));
                 }
                 if self.edit_has_selection() && !self.list_focus() {
                     // SAFETY: plain message to our own edit control.
@@ -1354,6 +1435,35 @@ impl SearchWin {
             return Some(Act::SysPreview);
         }
         let row = map.row_at(x, y)?;
+        let (ctrl, shift) = (key_down(VK_CONTROL), key_down(VK_SHIFT));
+        if ctrl || shift {
+            // Marks for several files (drag out, copy): Ctrl toggles a row,
+            // Shift marks the range from the anchor.
+            if shift {
+                let (a, b) = (self.anchor.min(row.index), self.anchor.max(row.index));
+                self.marked = (a..=b).collect();
+            } else {
+                if self.marked.is_empty() {
+                    self.marked.push(self.selected);
+                }
+                match self.marked.binary_search(&row.index) {
+                    Ok(k) => {
+                        self.marked.remove(k);
+                    }
+                    Err(k) => self.marked.insert(k, row.index),
+                }
+                self.anchor = row.index;
+            }
+            self.select(row.index);
+            self.invalidate();
+            return None;
+        }
+        // A press on a marked row may start a drag of all of them: the
+        // marks go only when the button is released without a drag.
+        if self.marked.binary_search(&row.index).is_err() {
+            self.unmark();
+        }
+        self.anchor = row.index;
         self.select(row.index);
         if render::contains(&row.title, x, y) {
             let action = self.shared.status.lock().unwrap().click_action.clone();
@@ -1372,8 +1482,17 @@ impl SearchWin {
     fn on_wheel(&mut self, x: f32, y: f32, delta: i16) {
         let notches = delta as f32 / 120.0;
         if self.map.preview.is_some_and(|r| render::contains(&r, x, y)) {
+            let pdf = self.pdf_shown();
+            if pdf && key_down(VK_CONTROL) {
+                self.zoom_pdf(Some(delta > 0));
+                return;
+            }
             let step = 60.0 * self.scale;
-            self.preview_scroll = (self.preview_scroll - notches * step).clamp(0.0, self.map.preview_max_scroll);
+            if pdf && key_down(VK_SHIFT) {
+                self.preview_hscroll = (self.preview_hscroll - notches * step).clamp(0.0, self.map.preview_max_hscroll);
+            } else {
+                self.preview_scroll = (self.preview_scroll - notches * step).clamp(0.0, self.map.preview_max_scroll);
+            }
             self.invalidate();
         } else if render::contains(&self.map.list, x, y) {
             self.scroll_list(if delta > 0 { -2 } else { 2 });
@@ -1405,7 +1524,7 @@ fn perform(hwnd: HWND, act: Act) {
             actions::copy_path(hwnd, &p);
         }
         Act::CopyFile(p) => {
-            actions::copy_file(hwnd, &p);
+            actions::copy_files(hwnd, &p);
         }
         Act::Settings => settingswin::show(),
         Act::Filter(i) => filter_menu(hwnd, i),
@@ -1433,7 +1552,7 @@ fn perform(hwnd: HWND, act: Act) {
                     actions::copy_path(hwnd, &hit.path);
                 }
                 Some(3) => {
-                    actions::copy_file(hwnd, &hit.path);
+                    actions::copy_files(hwnd, std::slice::from_ref(&hit.path));
                 }
                 Some(4) => {
                     with(|s| {
@@ -1648,6 +1767,9 @@ pub fn create(shared: Arc<Shared>) -> windows::core::Result<()> {
         image_bmp: None,
         pdf_pages: Vec::new(),
         pdf_requested: Vec::new(),
+        preview_hscroll: 0.0,
+        marked: Vec::new(),
+        anchor: 0,
         sys: Sys::Off,
         drag_from: None,
         map: HitMap::default(),
@@ -1778,8 +1900,12 @@ pub struct Snapshot {
     pub image_rect: Option<(f32, f32, f32, f32)>,
     /// A PDF preview: its page count and the first page with a query term.
     pub pdf: Option<(usize, Option<usize>)>,
-    /// Rendered PDF pages kept, with their highlight counts.
-    pub pdf_rendered: Vec<(usize, usize)>,
+    /// Rendered PDF pages kept: page, highlight count, pixel width.
+    pub pdf_rendered: Vec<(usize, usize, u32)>,
+    /// Zoom of a PDF preview.
+    pub pdf_zoom: Option<f32>,
+    /// Results marked with Ctrl/Shift+click.
+    pub marked: Vec<usize>,
     /// PDF pages in view in the last frame.
     pub pdf_visible: Vec<usize>,
     pub preview_scroll: f32,
@@ -1791,6 +1917,17 @@ pub struct Snapshot {
     pub chips: Vec<String>,
     pub count: String,
     pub cue: String,
+}
+
+/// Mark result rows as Ctrl+click does (self-test: mouse messages carry no
+/// key state).
+pub fn mark_rows(rows: &[usize]) {
+    with(|s| {
+        s.marked = rows.iter().copied().filter(|&i| i < s.hits.len()).collect();
+        s.marked.sort_unstable();
+        s.marked.dedup();
+        s.invalidate();
+    });
 }
 
 /// Scroll the preview by `dy` pixels, clamped to its range (self-test).
@@ -1823,7 +1960,9 @@ pub fn snapshot() -> Option<Snapshot> {
         preview_image: s.preview.doc().and_then(|d| d.image.as_ref()).map(|p| (p.width, p.height)),
         image_rect: s.map.image.map(|r| (r.left, r.top, r.right, r.bottom)),
         pdf: s.preview.doc().and_then(|d| d.pdf.as_ref()).map(|p| (p.pages.len(), p.first_hit)),
-        pdf_rendered: s.pdf_pages.iter().map(|p| (p.page, p.marks.len())).collect(),
+        pdf_rendered: s.pdf_pages.iter().map(|p| (p.page, p.marks.len(), p.pixels.width)).collect(),
+        pdf_zoom: s.preview.doc().and_then(|d| d.pdf.as_ref()).map(|p| p.zoom),
+        marked: s.marked.clone(),
         pdf_visible: s.map.pdf_visible.clone().collect(),
         preview_scroll: s.preview_scroll,
         system_preview: match &s.sys {
@@ -1881,6 +2020,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 || (vk == VK_F10.0 && mods & KEY_SHIFT != 0)
                 || (ctrl && vk == b'C' as u16 && (mods & KEY_SHIFT != 0 || !has_sel()))
                 || (ctrl && vk == b'P' as u16)
+                || (ctrl && [VK_OEM_PLUS.0, VK_OEM_MINUS.0, VK_ADD.0, VK_SUBTRACT.0, VK_NUMPAD0.0, b'0' as u16].contains(&vk))
                 || (alt && (b'1' as u16..=b'3' as u16).contains(&vk));
             if ours {
                 post(parent(), WM_SW_KEY, vk as usize, mods);
@@ -2090,7 +2230,9 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                     return None;
                 }
                 s.drag_from = None;
-                s.hits.get(i).map(|h| Act::Drag(h.path.clone()))
+                // A marked row drags every marked result.
+                let paths = if s.marked.binary_search(&i).is_ok() { s.marked_paths() } else { s.hits.get(i).map(|h| vec![h.path.clone()]).unwrap_or_default() };
+                (!paths.is_empty()).then_some(Act::Drag(paths))
             })
             .flatten();
         }

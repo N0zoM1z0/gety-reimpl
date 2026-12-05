@@ -49,7 +49,8 @@ loading and results come from titles and full text only.
 | `Enter` | Open the selected document |
 | `Ctrl+Enter` | Show it in Explorer |
 | `Ctrl+C` | Copy its path (with text selected in the query box: copy that text) |
-| `Ctrl+Shift+C` | Copy the file itself (paste into a folder or a mail) |
+| `Ctrl+Shift+C` | Copy the file itself, or the marked files (paste into a folder or a mail) |
+| `Ctrl+click`, `Shift+click` | Mark several results; dragging a marked row drags them all out |
 | `Ctrl+P`, or `Space` in the list | Open / close the preview |
 | `F3` | System preview of the selected file (again: back to the text) |
 | `Tab` | Move between the query box and the list (typing in the list continues the query) |
@@ -86,7 +87,10 @@ pages stack in a scrolling column at the pane's width, the view opens on
 the first page that holds a query term (of the first 300), and the terms
 are highlighted on the page where they are printed. Only the pages in
 view and one on either side are rendered and kept; the header adds the
-page count.
+page count and a counter in the corner shows the page in view.
+`Ctrl+PgUp`/`Ctrl+PgDn` turn pages; `Ctrl+wheel`, `Ctrl+plus`,
+`Ctrl+minus` zoom from 50 % to 200 % and `Ctrl+0` goes back to the
+pane's width; `Shift+wheel` scrolls a zoomed page sideways.
 
 *System preview* (button in the pane, `F3`) shows the file with the
 preview handler Windows has registered for its type — the one Explorer's

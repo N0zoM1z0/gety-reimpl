@@ -161,14 +161,19 @@ pub fn copy_path(hwnd: HWND, path: &str) -> bool {
 
 /// Put files on the clipboard like Explorer's Copy (`CF_HDROP` plus
 /// "Preferred DropEffect"), ready to paste into a folder or a mail.
-pub fn copy_file(hwnd: HWND, path: &str) -> bool {
+pub fn copy_files(hwnd: HWND, paths: &[String]) -> bool {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows::Win32::UI::Shell::DROPFILES;
-    if record("copy-file", path) {
-        return true;
+    if paths.is_empty() || record("copy-file", &paths.join("|")) {
+        return !paths.is_empty();
     }
-    let mut list: Vec<u16> = path.encode_utf16().collect();
-    list.extend([0, 0]);
+    // NUL-separated paths, a second NUL at the end.
+    let mut list: Vec<u16> = Vec::new();
+    for p in paths {
+        list.extend(p.encode_utf16());
+        list.push(0);
+    }
+    list.push(0);
     let header = std::mem::size_of::<DROPFILES>();
     // SAFETY: standard clipboard sequence; each HGLOBAL belongs to the
     // clipboard once SetClipboardData succeeds.
@@ -196,6 +201,43 @@ pub fn copy_file(hwnd: HWND, path: &str) -> bool {
         let _ = CloseClipboard();
         ok
     }
+}
+
+/// The shell's data object for several files. Files of one folder get the
+/// folder's own data object (as Explorer's selection does); files from
+/// several folders a shell item array's.
+pub fn data_object_many(hwnd: HWND, paths: &[String]) -> windows::core::Result<IDataObject> {
+    use windows::Win32::UI::Shell::{BHID_DataObject, ILFindLastID, IShellItemArray, SHCreateShellItemArrayFromIDLists};
+    let bad = || windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "bad path");
+    match paths {
+        [] => return Err(bad()),
+        [one] => return data_object(hwnd, one),
+        _ => {}
+    }
+    let pidls: Vec<*mut ITEMIDLIST> = paths.iter().filter_map(|p| pidl(p)).collect();
+    let parent = |p: &String| std::path::Path::new(p).parent().map(|d| d.to_string_lossy().to_lowercase());
+    let same_folder = paths.iter().all(|p| parent(p) == parent(&paths[0]));
+    // SAFETY: COM calls on interfaces obtained here; every PIDL is ours
+    // and freed below (the data objects keep their own copies).
+    let r = unsafe {
+        if pidls.len() != paths.len() {
+            Err(bad())
+        } else if same_folder {
+            let mut first: *mut ITEMIDLIST = std::ptr::null_mut();
+            SHBindToParent(pidls[0], Some(&mut first)).and_then(|folder: IShellFolder| {
+                let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|&p| ILFindLastID(p) as *const ITEMIDLIST).collect();
+                folder.GetUIObjectOf::<_, IDataObject>(hwnd, &children, None)
+            })
+        } else {
+            let list: Vec<*const ITEMIDLIST> = pidls.iter().map(|&p| p as *const ITEMIDLIST).collect();
+            SHCreateShellItemArrayFromIDLists(&list).and_then(|items: IShellItemArray| items.BindToHandler::<_, IDataObject>(None, &BHID_DataObject))
+        }
+    };
+    for p in pidls {
+        // SAFETY: allocated by SHParseDisplayName.
+        unsafe { CoTaskMemFree(Some(p as *const _)) };
+    }
+    r
 }
 
 /// The shell's data object for a file, as Explorer builds it for a drag:
@@ -244,16 +286,17 @@ pub fn hdrop_paths(obj: &IDataObject) -> windows::core::Result<Vec<String>> {
 /// link, never move. Modal until the drop; call without UI borrows held.
 /// Self-tests build and check the data object but never start the drag:
 /// `drag <path>` and `drag-hdrop <paths>` are recorded instead.
-pub fn drag_out(hwnd: HWND, path: &str) -> bool {
+pub fn drag_out(hwnd: HWND, paths: &[String]) -> bool {
     use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK};
-    let obj = match data_object(hwnd, path) {
+    let path = paths.join("|");
+    let obj = match data_object_many(hwnd, paths) {
         Ok(o) => o,
         Err(e) => {
             log(&format!("drag {path}: {e}"));
             return false;
         }
     };
-    if record("drag", path) {
+    if record("drag", &path) {
         let paths = hdrop_paths(&obj).map(|p| p.join("|")).unwrap_or_else(|e| format!("error {e}"));
         record("drag-hdrop", &paths);
         return true;

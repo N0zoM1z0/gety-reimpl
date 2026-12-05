@@ -117,9 +117,8 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
   `mcp-proxy.exe` against our server.
 - **Semantic parity** stops at float noise (document sets Jaccard 0.94);
   nothing further is expected without bit-matching ONNX Runtime.
-- **Previews**: multi-file drag out; PDF layout blocks (page/text/image
-  boxes) are not extracted; the PDF view has no zoom or page navigation
-  keys yet (the wheel scrolls).
+- **Previews**: PDF layout blocks (page/text/image boxes) are not
+  extracted.
 - **Other platforms**: no native desktop shell outside Windows (the host
   and its web UI run everywhere); `gy-infer` has no NEON kernels.
 - **Index size**: 41 MB against the reference's 162–170 MB on the same

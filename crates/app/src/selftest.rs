@@ -673,6 +673,10 @@ fn preview_checks(sw: HWND, edit: HWND, r: &mut Report, corpus: &std::path::Path
     if !skipped("system") {
         system_preview_checks(sw, r, &search);
     }
+    if !skipped("drag") {
+        let found = search("budget", "budget-2026.txt");
+        multi_drag_checks(sw, r, corpus, found);
+    }
     if !skipped("pdf") {
         if pdf_enabled() {
             let found = search("spectrograph", PDF_NAME);
@@ -730,7 +734,7 @@ fn pdf_checks(sw: HWND, r: &mut Report, found: bool, capture_to: Option<String>)
     pump_until(WAIT, || snap().pdf.is_some());
     let s = snap();
     r.check("pdf preview: three pages laid out, the first hit on page 2", found && s.pdf == Some((3, Some(1))), format!("found {found}, {:?}", s.pdf));
-    pump_until(WAIT, || snap().pdf_rendered.iter().any(|&(p, m)| p == 1 && m > 0));
+    pump_until(WAIT, || snap().pdf_rendered.iter().any(|&(p, m, _)| p == 1 && m > 0));
     pump_for(Duration::from_millis(200));
     // SAFETY: forcing the pending paint of our own window now.
     unsafe {
@@ -738,6 +742,7 @@ fn pdf_checks(sw: HWND, r: &mut Report, found: bool, capture_to: Option<String>)
     }
     let s = snap();
     let page2 = s.pdf_rendered.iter().find(|p| p.0 == 1).map(|p| p.1);
+    let width100 = s.pdf_rendered.iter().find(|p| p.0 == 1).map_or(0, |p| p.2);
     r.check(
         "pdf preview: scrolled to page 2, rendered with the term highlighted",
         s.preview_scroll > 0.0 && s.pdf_visible.contains(&1) && page2.is_some_and(|m| m >= 2),
@@ -750,11 +755,72 @@ fn pdf_checks(sw: HWND, r: &mut Report, found: bool, capture_to: Option<String>)
         }
     }
     memory(r, "PDF preview shown");
+    // Zoom in (Ctrl+plus): pages laid out and rendered 25 % wider; Ctrl+0 back.
+    post(sw, WM_SW_KEY, VK_OEM_PLUS.0 as usize, KEY_CTRL);
+    pump_until(WAIT, || snap().pdf_zoom == Some(1.25) && snap().pdf_rendered.iter().any(|p| p.2 > width100));
+    let s = snap();
+    let wide = s.pdf_rendered.iter().map(|p| p.2).max().unwrap_or(0);
+    r.check(
+        "pdf preview: Ctrl+plus zooms to 125 % and renders the pages wider",
+        s.pdf_zoom == Some(1.25) && width100 > 0 && (wide as f32 / width100 as f32 - 1.25).abs() < 0.02,
+        format!("zoom {:?}, widths {width100} -> {wide}", s.pdf_zoom),
+    );
+    post(sw, WM_SW_KEY, b'0' as usize, KEY_CTRL);
+    pump_until(WAIT, || snap().pdf_zoom == Some(1.0));
+    // Ctrl+PgDn: the next page's top.
+    let before = snap().preview_scroll;
+    post(sw, WM_SW_KEY, VK_NEXT.0 as usize, KEY_CTRL);
+    pump_until(WAIT, || snap().preview_scroll > before);
+    let s = snap();
+    r.check("pdf preview: Ctrl+0 resets the zoom, Ctrl+PgDn turns the page", s.pdf_zoom == Some(1.0) && s.preview_scroll > before && s.pdf_visible.contains(&2), format!("zoom {:?}, scroll {before} -> {}, visible {:?}", s.pdf_zoom, s.preview_scroll, s.pdf_visible));
     // Scroll to the end: the last page is rendered, far pages are dropped.
     searchwin::scroll_preview(f32::MAX);
     pump_until(WAIT, || snap().pdf_rendered.iter().any(|p| p.0 == 2));
     let s = snap();
     r.check("pdf preview: pages render as they scroll into view", s.pdf_visible.contains(&2) && s.pdf_rendered.iter().any(|p| p.0 == 2), format!("visible {:?}, rendered {:?}", s.pdf_visible, s.pdf_rendered));
+}
+
+/// Several marked results drag out (and copy) together, from one folder
+/// or several.
+fn multi_drag_checks(sw: HWND, r: &mut Report, corpus: &std::path::Path, found: bool) {
+    let root = corpus.join("budget-2026.txt").to_string_lossy().into_owned();
+    let item = |i: u32| corpus.join("items").join(format!("Budget item {i:02}.txt")).to_string_lossy().into_owned();
+    let mixed = vec![root.clone(), item(1)];
+    let same = vec![item(1), item(2)];
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let direct = |paths: &Vec<String>| actions::data_object_many(sw, paths).and_then(|o| actions::hdrop_paths(&o)).map(sorted);
+    let (a, b) = (direct(&mixed), direct(&same));
+    r.check(
+        "drag out: a data object for files of several folders and of one",
+        a.as_ref().is_ok_and(|p| *p == sorted(mixed.clone())) && b.as_ref().is_ok_and(|p| *p == sorted(same.clone())),
+        format!("{a:?} / {b:?}"),
+    );
+    // Through the window: two marked rows from different folders, a drag
+    // from one of them.
+    let s = snap();
+    let in_dir = |d: &std::path::Path| s.paths.iter().position(|p| std::path::Path::new(p).parent() == Some(d));
+    let rows: Vec<usize> = [in_dir(corpus), in_dir(&corpus.join("items"))].into_iter().flatten().collect();
+    let want: Vec<String> = rows.iter().map(|&i| s.paths[i].clone()).collect();
+    searchwin::mark_rows(&rows);
+    let s = snap();
+    if let Some((_, row, title)) = s.rows.iter().find(|x| Some(&x.0) == rows.first()).copied() {
+        let (x, y) = ((title[0] + 10.0) as i32, (title[3] + 4.0).min(row[3] - 2.0) as i32);
+        let at = |x: i32, y: i32| ((y as isize & 0xFFFF) << 16) | (x as isize & 0xFFFF);
+        post(sw, WM_LBUTTONDOWN, 0x0001, at(x, y));
+        post(sw, WM_MOUSEMOVE, 0x0001, at(x + 40, y + 30));
+        post(sw, WM_LBUTTONUP, 0, at(x + 40, y + 30));
+        pump_until(WAIT, || actions::recorded().iter().any(|e| e.starts_with("drag ") && e.contains('|')));
+    }
+    let rec: Vec<String> = actions::recorded().into_iter().filter(|e| e.starts_with("drag ") && e.contains('|')).collect();
+    let dragged = rec.last().map(|e| sorted(e["drag ".len()..].split('|').map(String::from).collect()));
+    r.check(
+        "drag out: marked results drag out together",
+        found && rows.len() == 2 && s.marked.len() == 2 && dragged.as_ref().is_some_and(|d| *d == sorted(want.clone())),
+        format!("found {found}, rows {rows:?} of {}, marked {:?}, dragged {dragged:?}", s.paths.len(), s.marked),
+    );
 }
 
 /// Drag out: a press on a row and a move beyond the drag threshold build

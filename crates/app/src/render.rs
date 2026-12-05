@@ -522,6 +522,8 @@ pub struct Frame<'a> {
     pub query: Option<&'a str>,
     pub hits: &'a [Hit],
     pub selected: usize,
+    /// Rows marked with Ctrl/Shift+click (drawn as selected).
+    pub marked: &'a [usize],
     pub scroll: usize,
     pub hover: Option<usize>,
     pub list_focus: bool,
@@ -539,6 +541,8 @@ pub struct Frame<'a> {
     /// Rendered pages of a PDF preview (any subset; the rest are drawn as
     /// blank pages).
     pub pdf_pages: &'a [PdfPageBitmap<'a>],
+    /// Horizontal scroll of a zoomed PDF preview.
+    pub preview_hscroll: f32,
     pub sys: SysView<'a>,
     pub now: i64,
     pub offset_secs: i32,
@@ -565,6 +569,8 @@ pub struct HitMap {
     pub preview_max_scroll: f32,
     /// PDF pages (0-based) in view in the last frame.
     pub pdf_visible: std::ops::Range<usize>,
+    /// Horizontal scroll range of a PDF wider than the pane.
+    pub preview_max_hscroll: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -818,9 +824,9 @@ fn draw_list(p: &Painter<'_>, f: &Frame<'_>, map: &mut HitMap, icons: &mut dyn I
         let rh = g.row_h(hit);
         let r = rect(x0, top, x1, top + rh - 2.0 * s);
         let selected = i == f.selected;
-        if selected {
+        if selected || f.marked.binary_search(&i).is_ok() {
             p.round(r, 8.0 * s, &ink.selected);
-            if f.list_focus {
+            if selected && f.list_focus {
                 p.outline(r, 8.0 * s, &ink.accent, 1.5 * s);
             }
         } else if f.hover == Some(i) {
@@ -960,7 +966,9 @@ fn draw_preview(p: &Painter<'_>, f: &Frame<'_>, pr: D2D_RECT_F, state: &PreviewS
     map.preview_max_scroll = (doc.height - bh).max(0.0);
     let scroll = scroll.clamp(0.0, map.preview_max_scroll);
     if let Some(pdf) = &doc.pdf {
-        draw_pdf(p, f, body, pdf, scroll, map);
+        map.preview_max_hscroll = (pdf.content_width() - (body.right - body.left)).max(0.0);
+        let hscroll = f.preview_hscroll.clamp(0.0, map.preview_max_hscroll);
+        draw_pdf(p, f, body, pdf, scroll, hscroll, map);
         draw_scrollbar(p, pr, body, doc.height, scroll, map.preview_max_scroll, s);
         return Ok(());
     }
@@ -998,15 +1006,17 @@ fn draw_scrollbar(p: &Painter<'_>, pr: D2D_RECT_F, body: D2D_RECT_F, height: f32
 }
 
 /// PDF pages in view: rendered ones as bitmaps with their highlights,
-/// the others as blank pages until they arrive.
-fn draw_pdf(p: &Painter<'_>, f: &Frame<'_>, body: D2D_RECT_F, pdf: &PdfLayout, scroll: f32, map: &mut HitMap) {
+/// the others as blank pages until they arrive; a page counter (and the
+/// zoom when not 100 %) in the body's corner.
+fn draw_pdf(p: &Painter<'_>, f: &Frame<'_>, body: D2D_RECT_F, pdf: &PdfLayout, scroll: f32, hscroll: f32, map: &mut HitMap) {
     let bh = body.bottom - body.top;
     let visible = pdf.visible(scroll, scroll + bh);
     // SAFETY: clip set and restored around the body, between BeginDraw/EndDraw.
     unsafe { p.rt.PushAxisAlignedClip(&body, D2D1_ANTIALIAS_MODE_ALIASED) };
     for i in visible.clone() {
         let (l, t, w, h) = pdf.pages[i];
-        let r = rect(body.left + l, body.top + t - scroll, body.left + l + w, body.top + t - scroll + h);
+        let left = body.left + l - hscroll;
+        let r = rect(left, body.top + t - scroll, left + w, body.top + t - scroll + h);
         p.fill(rect(r.left - 1.0, r.top - 1.0, r.right + 1.0, r.bottom + 1.0), &p.ink.border);
         match f.pdf_pages.iter().find(|b| b.page == i) {
             Some(b) => {
@@ -1021,6 +1031,18 @@ fn draw_pdf(p: &Painter<'_>, f: &Frame<'_>, body: D2D_RECT_F, pdf: &PdfLayout, s
     }
     // SAFETY: pairs the push above.
     unsafe { p.rt.PopAxisAlignedClip() };
+    if !pdf.pages.is_empty() {
+        let s = p.s;
+        let page = pdf.page_at(scroll + bh / 3.0) + 1;
+        let mut label = format!("{page} / {}", pdf.pages.len());
+        if (pdf.zoom - 1.0).abs() > 1e-3 {
+            label.push_str(&format!("  ·  {:.0} %", pdf.zoom * 100.0));
+        }
+        let w = p.fonts.width(&p.fonts.footer, &label) + 22.0 * s;
+        let r = rect(body.right - w - 14.0 * s, body.top + 6.0 * s, body.right - 14.0 * s, body.top + 28.0 * s);
+        p.round(r, 4.0 * s, &p.ink.badge_bg);
+        p.text(&label, &p.fonts.footer, rect(r.left + 10.0 * s, r.top + 2.0 * s, r.right - 6.0 * s, r.bottom), &p.ink.badge_text);
+    }
     map.pdf_visible = visible;
 }
 

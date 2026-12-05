@@ -602,34 +602,77 @@ pub struct PdfLayout {
     pub first_hit: Option<usize>,
     /// The highlighted terms.
     pub terms: Vec<String>,
+    /// Page sizes in points, for laying out again at another zoom.
+    pub sizes: Vec<(f32, f32)>,
+    /// The body width the pages fit at 100 % and the UI scale.
+    pub fit_width: f32,
+    pub scale: f32,
+    /// Zoom factor (1 = pages as wide as the body).
+    pub zoom: f32,
 }
 
 /// Gap between PDF pages and around them.
 pub const PDF_GAP: f32 = 8.0;
 /// Tallest page bitmap (pixels); taller pages are drawn narrower.
 pub const PDF_MAX_SIDE: f32 = 8192.0;
+/// Zoom steps of a PDF preview (1 = pages as wide as the pane).
+pub const PDF_ZOOM: [f32; 8] = [0.5, 0.67, 0.8, 1.0, 1.25, 1.5, 1.75, 2.0];
 
 impl PdfLayout {
     /// Lay pages of `sizes` points out `width` pixels wide (narrower if a
     /// page would exceed [`PDF_MAX_SIDE`]), `s` the UI scale.
     pub fn new(path: String, sizes: &[(f32, f32)], width: f32, s: f32, first_hit: Option<usize>, terms: Vec<String>) -> PdfLayout {
-        let gap = (PDF_GAP * s).round();
+        let mut l = PdfLayout { path, pages: Vec::new(), first_hit, terms, sizes: sizes.to_vec(), fit_width: width, scale: s, zoom: 1.0 };
+        l.lay_out();
+        l
+    }
+
+    /// The same document at zoom `z` (clamped to [`PDF_ZOOM`]).
+    pub fn zoomed(&self, z: f32) -> PdfLayout {
+        let mut l = PdfLayout { pages: Vec::new(), zoom: z.clamp(PDF_ZOOM[0], PDF_ZOOM[PDF_ZOOM.len() - 1]), ..self.clone() };
+        l.lay_out();
+        l
+    }
+
+    fn lay_out(&mut self) {
+        let width = (self.fit_width * self.zoom).floor().max(1.0);
+        let gap = (PDF_GAP * self.scale).round();
         let mut top = gap;
-        let pages = sizes
+        self.pages = self
+            .sizes
             .iter()
             .map(|&(pw, ph)| {
-                let mut w = width.floor().max(1.0);
+                let mut w = width;
                 let mut h = (w * ph / pw.max(1.0)).round().max(1.0);
                 if h > PDF_MAX_SIDE {
                     w = (w * PDF_MAX_SIDE / h).floor().max(1.0);
                     h = PDF_MAX_SIDE;
                 }
-                let r = (((width - w) / 2.0).max(0.0).round(), top, w, h);
+                // Narrower pages are centred in the body (or the widest page).
+                let r = (((width.max(self.fit_width) - w) / 2.0).max(0.0).round(), top, w, h);
                 top += h + gap;
                 r
             })
             .collect();
-        PdfLayout { path, pages, first_hit, terms }
+    }
+
+    /// Width of the laid-out pages (at least the body's).
+    pub fn content_width(&self) -> f32 {
+        self.pages.iter().map(|p| p.0 + p.2).fold(self.fit_width, f32::max)
+    }
+
+    /// The page shown at body offset `y` (the last page above it in a gap).
+    pub fn page_at(&self, y: f32) -> usize {
+        self.pages.partition_point(|&(_, t, _, _)| t <= y).saturating_sub(1)
+    }
+
+    /// The zoom step after `z` going `up` or down (see [`PDF_ZOOM`]).
+    pub fn next_zoom(z: f32, up: bool) -> f32 {
+        if up {
+            PDF_ZOOM.iter().copied().find(|&s| s > z + 1e-3).unwrap_or(PDF_ZOOM[PDF_ZOOM.len() - 1])
+        } else {
+            PDF_ZOOM.iter().rev().copied().find(|&s| s < z - 1e-3).unwrap_or(PDF_ZOOM[0])
+        }
     }
 
     /// Height of the laid-out pages, gaps included.
@@ -1098,6 +1141,16 @@ mod tests {
         assert_eq!((top0, h0), (16.0, PDF_MAX_SIDE));
         assert!(w0 < 100.0 && (l0 - (600.0 - w0) / 2.0).abs() <= 0.5);
         assert_eq!(t.pages[1], (0.0, 16.0 + PDF_MAX_SIDE + 16.0, 600.0, 464.0));
+        // Zoom: pages twice as wide, the content wider than the body; half
+        // as wide, centred.
+        let z = l.zoomed(2.0);
+        assert_eq!((z.pages[0].2, z.content_width()), (1200.0, 1200.0));
+        assert_eq!(z.pages[1].1, 8.0 + 1553.0 + 8.0);
+        let h = l.zoomed(0.5);
+        assert_eq!(h.pages[0], (150.0, 8.0, 300.0, 388.0));
+        assert_eq!(l.zoomed(9.0).zoom, 2.0);
+        assert_eq!((l.page_at(0.0), l.page_at(791.0), l.page_at(792.0), l.page_at(99_999.0)), (0, 0, 1, 2));
+        assert_eq!((PdfLayout::next_zoom(1.0, true), PdfLayout::next_zoom(1.0, false), PdfLayout::next_zoom(2.0, true)), (1.25, 0.8, 2.0));
     }
 
 }
