@@ -40,7 +40,6 @@ pub fn start(paths: Paths, api_port: Option<u16>, lan: bool) -> std::io::Result<
     let engine = Engine::open(paths, parts)?;
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
     engine.start_workers(workers);
-    engine.start_watchers();
     let endpoint = engine.paths.endpoint();
     gy_host::ipc::serve(engine.clone(), &endpoint)?;
     let port = api_port.unwrap_or_else(|| engine.settings.get("general.api_port").and_then(|v| v.as_u64()).unwrap_or(31226) as u16);
@@ -49,6 +48,10 @@ pub fn start(paths: Paths, api_port: Option<u16>, lan: bool) -> std::io::Result<
     let api = format!("http://127.0.0.1:{}/api/v1", addr.port());
     *engine.api_url.lock().unwrap() = Some(api.clone());
     gy_host::ipc::write_host_record(&engine, &endpoint, &api)?;
+    // Watchers last: setting them up walks the folders (inotify needs a
+    // watch per directory), the front doors must not wait for that.
+    let e = engine.clone();
+    std::thread::Builder::new().name("gy-watch-setup".into()).spawn(move || e.start_watchers())?;
     gy_host::engine::log(&format!("host ready: cli {endpoint}, api {api}, data {}", engine.paths.data.display()));
     Ok(engine)
 }

@@ -83,6 +83,8 @@ pub struct Engine {
     queued: Mutex<HashSet<EntryId>>,
     wake: Condvar,
     pub paused: AtomicBool,
+    /// Set while the start-up reconciliation runs.
+    reconciling: AtomicBool,
     pub boosting: AtomicBool,
     pub stopping: AtomicBool,
     /// Bumped on every catalog change (search caches, snapshot scheduling).
@@ -122,6 +124,7 @@ impl Engine {
             queued: Mutex::new(HashSet::new()),
             wake: Condvar::new(),
             paused: AtomicBool::new(false),
+            reconciling: AtomicBool::new(true),
             boosting: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             generation: AtomicU64::new(1),
@@ -130,7 +133,6 @@ impl Engine {
             api_url: Mutex::new(None),
             watchers: Mutex::new(Vec::new()),
         });
-        e.reconcile();
         Ok(e)
     }
 
@@ -469,7 +471,18 @@ impl Engine {
     }
 
     /// Spawn `n` extraction workers and the housekeeping thread.
+    /// Start the background machinery: reconcile the sources with the disk
+    /// (on its own thread, so the front doors open at once), then `n`
+    /// extraction workers and housekeeping.
     pub fn start_workers(self: &Arc<Self>, n: usize) {
+        let e = self.clone();
+        std::thread::Builder::new()
+            .name("gy-reconcile".into())
+            .spawn(move || {
+                e.reconcile();
+                e.reconciling.store(false, Ordering::SeqCst);
+            })
+            .ok();
         for i in 0..n.max(1) {
             let e = self.clone();
             std::thread::Builder::new().name(format!("gy-extract-{i}")).spawn(move || e.worker()).ok();
@@ -585,7 +598,7 @@ impl Engine {
     pub fn wait_idle(&self, limit: Duration) -> bool {
         let t = Instant::now();
         while t.elapsed() < limit {
-            if self.pending() == 0 && self.queued.lock().unwrap().is_empty() {
+            if !self.reconciling.load(Ordering::SeqCst) && self.pending() == 0 && self.queued.lock().unwrap().is_empty() {
                 let cat = self.catalog.read().unwrap();
                 if !cat.doc_ids().any(|d| cat.state(d) == DocState::Pending) {
                     return true;
