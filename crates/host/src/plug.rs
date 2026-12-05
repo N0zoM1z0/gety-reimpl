@@ -17,8 +17,20 @@ pub struct Extracted {
 }
 
 pub trait Extractor: Send + Sync {
-    /// Extract `path` of type `ty`. `Err` marks the document failed.
+    /// Extract `path` of type `ty` (the fast pass). `Err` marks the
+    /// document failed.
     fn extract(&self, path: &Path, ty: FileType) -> Result<Extracted, String>;
+    /// Whether documents of `ty` get a deep pass (OCR) after the fast one;
+    /// `ocr` says whether recognition is switched on for the type.
+    fn has_deep(&self, ty: FileType, ocr: bool) -> bool {
+        let _ = (ty, ocr);
+        false
+    }
+    /// The deep pass: the document's whole text, recognised text included.
+    /// Runs on a low-priority worker that pauses with AI indexing.
+    fn extract_deep(&self, path: &Path, ty: FileType) -> Result<Extracted, String> {
+        self.extract(path, ty)
+    }
 }
 
 /// A snippet as the reference reports it.

@@ -250,11 +250,10 @@ pub fn start(paths: Paths, api_port: Option<u16>, lan: bool) -> std::io::Result<
     Ok(engine)
 }
 
-/// The compute governor: semantic indexing pauses when asked to, and on
-/// battery power when the user prefers saving it; `boost` (AC power only)
-/// lifts the pacing until indexing is complete.
+/// The compute governor: AI work (OCR and embeddings) is held on battery
+/// power when the user prefers saving it, and while indexing is paused;
+/// `boost` (AC power only) lifts the pacing until indexing is complete.
 fn start_governor(engine: &Arc<Engine>) {
-    let Some(sem) = engine.semantic.clone() else { return };
     let weak = Arc::downgrade(engine);
     std::thread::Builder::new()
         .name("gy-governor".into())
@@ -266,14 +265,18 @@ fn start_governor(engine: &Arc<Engine>) {
                 }
                 let battery = power::on_battery();
                 let mut boosting = e.boosting.load(Ordering::SeqCst);
-                let done = e.pending() == 0 && sem.progress().pending == 0;
+                let sem_pending = e.semantic.as_ref().map_or(0, |s| s.progress().pending);
+                let done = e.pending() == 0 && e.pending_deep() == 0 && sem_pending == 0;
                 if boosting && (battery || done) {
                     e.boosting.store(false, Ordering::SeqCst);
                     boosting = false;
                 }
                 let saver = battery && e.settings.bool("general.prefer_battery_saver_enabled");
-                sem.pause(e.paused.load(Ordering::SeqCst) || (saver && !boosting));
-                sem.set_boost(boosting);
+                e.ai_held.store(saver && !boosting, Ordering::SeqCst);
+                if let Some(sem) = &e.semantic {
+                    sem.pause(e.ai_paused());
+                    sem.set_boost(boosting);
+                }
                 drop(e);
                 std::thread::sleep(std::time::Duration::from_secs(5));
             }

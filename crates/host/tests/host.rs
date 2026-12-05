@@ -194,3 +194,61 @@ fn custom_connector_documents() {
     assert_eq!(e.custom_count("acme-notes"), 0);
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// Fast pass: nothing for images; deep pass: "recognised" text.
+struct OcrExtractor;
+impl Extractor for OcrExtractor {
+    fn extract(&self, path: &Path, ty: gy_catalog::FileType) -> Result<Extracted, String> {
+        if ty == gy_catalog::FileType::Image {
+            return Ok(Extracted::default());
+        }
+        TextExtractor.extract(path, ty)
+    }
+    fn has_deep(&self, ty: gy_catalog::FileType, ocr: bool) -> bool {
+        ocr && ty == gy_catalog::FileType::Image
+    }
+    fn extract_deep(&self, _path: &Path, _ty: gy_catalog::FileType) -> Result<Extracted, String> {
+        Ok(Extracted { text: "a nebula over the harbour".into(), ..Default::default() })
+    }
+}
+
+#[test]
+fn deep_pass_waits_for_resume_and_adds_text() {
+    let base = std::env::temp_dir().join(format!("gy-host-deep-{}", std::process::id()));
+    let docs = base.join("docs");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("photo.png"), b"not really a png").unwrap();
+    std::fs::write(docs.join("notes.txt"), "plain notes").unwrap();
+    let parts = Parts { extractor: Some(Arc::new(OcrExtractor)), content: Some(Arc::new(MemIndex::default())), semantic: None };
+    let e = Engine::open(Paths::at(base.join("profile")), parts).unwrap();
+    e.start_workers(1);
+    e.dispatch(&json!({"method": "index.pause"}));
+    e.add_source(&docs.to_string_lossy(), None).unwrap();
+    assert!(e.wait_idle(Duration::from_secs(10)));
+    let st = e.dispatch(&json!({"method": "status"}));
+    assert_eq!(st["result"]["indexing"]["awaiting_deep"], 1, "{st}");
+    assert_eq!(st["result"]["indexing"]["complete"], false);
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "nebula", "semantic": false}}));
+    assert_eq!(r["result"]["total_count"], 0, "{r}");
+
+    e.dispatch(&json!({"method": "index.resume"}));
+    assert!(e.wait_idle(Duration::from_secs(10)));
+    let st = e.dispatch(&json!({"method": "status"}));
+    assert_eq!(st["result"]["indexing"]["awaiting_deep"], 0, "{st}");
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "nebula", "semantic": false}}));
+    assert_eq!(r["result"]["total_count"], 1, "{r}");
+    assert_eq!(r["result"]["results"][0]["title"]["text"], "photo.png");
+
+    // Switching OCR off leaves finished documents alone and stops queueing.
+    e.dispatch(&json!({"method": "config.set", "params": {"key": "general.ocr.enabled", "value": "false"}}));
+    std::fs::write(docs.join("second.png"), b"x").unwrap();
+    e.resync_source(&e.sources()[0]);
+    assert!(e.wait_idle(Duration::from_secs(10)));
+    let st = e.dispatch(&json!({"method": "status"}));
+    assert_eq!(st["result"]["indexing"]["awaiting_deep"], 0, "{st}");
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "nebula", "semantic": false}}));
+    assert_eq!(r["result"]["total_count"], 1, "{r}");
+    e.stop();
+    let _ = std::fs::remove_dir_all(base);
+}

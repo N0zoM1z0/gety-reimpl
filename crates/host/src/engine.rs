@@ -82,7 +82,14 @@ pub struct Engine {
     queue: Mutex<VecDeque<EntryId>>,
     queued: Mutex<HashSet<EntryId>>,
     wake: Condvar,
+    /// Documents awaiting the deep pass (OCR), and the set guarding it.
+    deep: Mutex<(VecDeque<EntryId>, HashSet<EntryId>)>,
+    deep_wake: Condvar,
+    /// Set while the deep pass runs one document.
+    deep_busy: AtomicBool,
     pub paused: AtomicBool,
+    /// AI work (OCR, embeddings) held back by the power governor.
+    pub ai_held: AtomicBool,
     /// Set while the start-up reconciliation runs.
     reconciling: AtomicBool,
     pub boosting: AtomicBool,
@@ -126,7 +133,11 @@ impl Engine {
             queue: Mutex::new(VecDeque::new()),
             queued: Mutex::new(HashSet::new()),
             wake: Condvar::new(),
+            deep: Mutex::new((VecDeque::new(), HashSet::new())),
+            deep_wake: Condvar::new(),
+            deep_busy: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            ai_held: AtomicBool::new(false),
             reconciling: AtomicBool::new(true),
             boosting: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -235,8 +246,61 @@ impl Engine {
             }
         }
         self.enqueue(todo);
+        self.requeue_deep();
         self.queue_missing_vectors();
         self.bump();
+    }
+
+    /// Whether documents of `ty` get a deep pass with the current settings.
+    fn deep_enabled(&self, ty: gy_catalog::FileType) -> bool {
+        let ocr = self.settings.bool("general.ocr.enabled") && self.settings.policies().get(ty).ocr;
+        self.extractor.as_ref().is_some_and(|x| x.has_deep(ty, ocr))
+    }
+
+    /// Line the deep queue up with the settings: documents awaiting the
+    /// deep pass are queued (or settle at fast-complete when it is switched
+    /// off), fast-complete documents of a type that now has one wait for it.
+    pub fn requeue_deep(&self) {
+        let mut todo = Vec::new();
+        {
+            let mut cat = self.catalog.write().unwrap();
+            let ids: Vec<EntryId> = cat.doc_ids().filter(|&d| matches!(cat.state(d), DocState::AwaitingDeep | DocState::FastComplete)).collect();
+            for id in ids {
+                let Some(ty) = cat.kind(id) else { continue };
+                if self.deep_enabled(ty) {
+                    cat.set_state(id, DocState::AwaitingDeep);
+                    todo.push(id);
+                } else if cat.state(id) == DocState::AwaitingDeep {
+                    cat.set_state(id, DocState::FastComplete);
+                }
+            }
+        }
+        self.enqueue_deep(todo);
+        self.bump();
+    }
+
+    fn enqueue_deep(&self, ids: Vec<EntryId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut g = self.deep.lock().unwrap();
+        let (q, seen) = &mut *g;
+        for id in ids {
+            if seen.insert(id) {
+                q.push_back(id);
+            }
+        }
+        self.deep_wake.notify_all();
+    }
+
+    /// Documents waiting for the deep pass.
+    pub fn pending_deep(&self) -> usize {
+        self.deep.lock().unwrap().0.len() + usize::from(self.deep_busy.load(Ordering::SeqCst))
+    }
+
+    /// Whether AI work (OCR, embeddings) is paused right now.
+    pub fn ai_paused(&self) -> bool {
+        (self.paused.load(Ordering::SeqCst) || self.ai_held.load(Ordering::SeqCst)) && !self.stopping.load(Ordering::SeqCst)
     }
 
     /// Documents whose text is indexed but whose vectors are missing (a new
@@ -541,6 +605,8 @@ impl Engine {
             std::thread::Builder::new().name(format!("gy-extract-{i}")).spawn(move || e.worker()).ok();
         }
         let e = self.clone();
+        std::thread::Builder::new().name("gy-deep".into()).spawn(move || e.deep_worker()).ok();
+        let e = self.clone();
         std::thread::Builder::new().name("gy-housekeeping".into()).spawn(move || e.housekeeping()).ok();
     }
 
@@ -591,7 +657,7 @@ impl Engine {
                         s.index(id as u64, &title, &ex.text, policy.semantic);
                     }
                 }
-                DocState::FastComplete
+                if self.deep_enabled(ty) { DocState::AwaitingDeep } else { DocState::FastComplete }
             }
             Err(_) => {
                 if let Some(c) = &self.content {
@@ -601,7 +667,77 @@ impl Engine {
             }
         };
         let mut cat = self.catalog.write().unwrap();
-        if cat.is_live(id) && cat.state(id) == DocState::Pending {
+        let set = cat.is_live(id) && cat.state(id) == DocState::Pending;
+        if set {
+            cat.set_state(id, state);
+        }
+        drop(cat);
+        if set && state == DocState::AwaitingDeep {
+            self.enqueue_deep(vec![id]);
+        }
+        self.bump();
+    }
+
+    /// The deep-pass worker: one document at a time, held while AI work is
+    /// paused, at the lowest thread priority the platform offers.
+    fn deep_worker(&self) {
+        lower_thread_priority();
+        loop {
+            let id = {
+                let mut g = self.deep.lock().unwrap();
+                loop {
+                    if self.stopping.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if !self.ai_paused()
+                        && let Some(id) = g.0.pop_front()
+                    {
+                        g.1.remove(&id);
+                        self.deep_busy.store(true, Ordering::SeqCst);
+                        break id;
+                    }
+                    g = self.deep_wake.wait_timeout(g, Duration::from_millis(500)).unwrap().0;
+                }
+            };
+            self.process_deep(id);
+            self.deep_busy.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Run the deep pass of one document and replace its text.
+    fn process_deep(&self, id: EntryId) {
+        let (path, title, ty) = {
+            let cat = self.catalog.read().unwrap();
+            if !cat.is_live(id) || !cat.is_doc(id) || cat.state(id) != DocState::AwaitingDeep {
+                return;
+            }
+            (cat.path(id), cat.name(id).to_string(), cat.kind(id))
+        };
+        let (Some(ty), Some(x)) = (ty, &self.extractor) else { return };
+        let state = match x.extract_deep(Path::new(&path), ty) {
+            Ok(ex) => {
+                if let Some(c) = &self.content
+                    && let Err(err) = c.upsert(id as u64, &ex.text, ex.markdown)
+                {
+                    self.error("content", format!("index write failed: {err}"));
+                    return;
+                }
+                if let Some(s) = &self.semantic
+                    && self.settings.bool("general.semantic.enabled")
+                {
+                    s.index(id as u64, &title, &ex.text, self.settings.policies().get(ty).semantic);
+                }
+                DocState::FullComplete
+            }
+            Err(err) => {
+                // The fast text stays searchable; the deep pass is not retried
+                // until the document changes.
+                log(&format!("deep extraction of {path} failed: {err}"));
+                DocState::FastComplete
+            }
+        };
+        let mut cat = self.catalog.write().unwrap();
+        if cat.is_live(id) && cat.state(id) == DocState::AwaitingDeep {
             cat.set_state(id, state);
         }
         drop(cat);
@@ -643,17 +779,23 @@ impl Engine {
             sem.pause(true);
         }
         self.wake.notify_all();
+        self.deep_wake.notify_all();
         self.watchers.lock().unwrap().clear();
         self.save();
     }
 
-    /// Wait until the extraction queue is empty (tests, `--wait`).
+    /// Wait until extraction is idle (tests, `--wait`): the fast queue
+    /// empty and, unless AI work is paused, the deep queue too.
     pub fn wait_idle(&self, limit: Duration) -> bool {
         let t = Instant::now();
         while t.elapsed() < limit {
-            if !self.reconciling.load(Ordering::SeqCst) && self.pending() == 0 && self.queued.lock().unwrap().is_empty() {
+            if !self.reconciling.load(Ordering::SeqCst)
+                && self.pending() == 0
+                && self.queued.lock().unwrap().is_empty()
+                && (self.ai_paused() || self.pending_deep() == 0)
+            {
                 let cat = self.catalog.read().unwrap();
-                if !cat.doc_ids().any(|d| cat.state(d) == DocState::Pending) {
+                if !cat.doc_ids().any(|d| cat.state(d) == DocState::Pending || (!self.ai_paused() && cat.state(d) == DocState::AwaitingDeep)) {
                     return true;
                 }
             }
@@ -677,6 +819,25 @@ fn absolute(p: &Path) -> String {
     let s = abs.to_string_lossy().into_owned();
     let t = s.trim_end_matches(['\\', '/']);
     if t.is_empty() || t.ends_with(':') { s } else { t.to_string() }
+}
+
+/// Drop the calling thread to background priority (best effort).
+fn lower_thread_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        // SAFETY: pseudo-handle of the current thread.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: plain syscall; on Linux `who = 0` is the calling thread.
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        }
+    }
 }
 
 pub fn log(msg: &str) {

@@ -113,7 +113,7 @@ impl Engine {
             "index.resume" => {
                 self.paused.store(false, Ordering::SeqCst);
                 if let Some(sem) = &self.semantic {
-                    sem.pause(false);
+                    sem.pause(self.ai_paused());
                 }
                 ok(json!({"paused": false}))
             }
@@ -132,8 +132,13 @@ impl Engine {
                 let key = s(&p, "key").unwrap_or("");
                 match self.settings.set(key, s(&p, "value").unwrap_or("")) {
                     Ok(v) => {
-                        if key.starts_with("fs_index_settings") {
+                        if key.starts_with("file_type_policies") {
+                            self.catalog.write().unwrap().set_policies(&self.settings.policies());
+                        }
+                        if key.starts_with("fs_index_settings") || key.starts_with("file_type_policies") {
                             self.reconcile();
+                        } else if key == "general.ocr.enabled" {
+                            self.requeue_deep();
                         }
                         ok(json!({"key": key, "value": v, "effect": "live"}))
                     }
@@ -221,9 +226,14 @@ impl Engine {
         let mut files = 0u64;
         let mut pending = 0u64;
         let mut failed = 0u64;
+        let mut deep = 0u64;
         for d in cat.doc_ids() {
             match cat.state(d) {
                 DocState::Pending => pending += 1,
+                DocState::AwaitingDeep => {
+                    deep += 1;
+                    files += 1;
+                }
                 DocState::Failed => failed += 1,
                 s if s.has_text() => files += 1,
                 _ => {}
@@ -243,11 +253,11 @@ impl Engine {
                 "api": self.api_endpoint(),
             },
             "indexing": {
-                "complete": pending == 0 && sem.pending == 0,
+                "complete": pending == 0 && deep == 0 && sem.pending == 0,
                 "files": files,
                 "pending_extract": pending,
                 "failed": failed,
-                "awaiting_deep": 0,
+                "awaiting_deep": deep,
                 "semantic_done": sem.done,
                 "semantic_pending": sem.pending,
                 "paused": self.paused.load(Ordering::SeqCst),
