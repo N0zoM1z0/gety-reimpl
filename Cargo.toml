@@ -8,6 +8,7 @@ members = [
     "crates/ntfs",
     "crates/service",
     "crates/text",
+    "crates/extract",
     "crates/embed",
     "crates/search",
     "crates/vector",
@@ -33,6 +34,7 @@ gy-fs = { path = "crates/fs" }
 gy-ntfs = { path = "crates/ntfs" }
 gy-search = { path = "crates/search" }
 gy-text = { path = "crates/text" }
+gy-extract = { path = "crates/extract" }
 gy-embed = { path = "crates/embed" }
 gy-host = { path = "crates/host" }
 gy-vector = { path = "crates/vector" }

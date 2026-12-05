@@ -1,0 +1,19 @@
+[package]
+name = "gy-extract"
+description = "Text extraction for gety-reimpl: plain text with encoding detection, Markdown, HTML, OOXML, OpenDocument, RTF, EPUB, legacy Office (CFB) and PDF (via PDFium loaded at runtime)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chardetng = "1.0.0"
+encoding_rs = "0.8.35"
+libloading = "0.8.9"
+memchr = "2.7"
+quick-xml = "0.41.0"
+zip = { version = "6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[lints]
+workspace = true
