@@ -202,7 +202,8 @@ scripted create / rename / move / modify / delete in a scratch folder in
 the temp directory (which must be on that volume), applying the records
 as the host does and checking the index after each step. It only reads
 the volume and writes that scratch folder; the JSON report holds counts
-and timings, and paths only with `--show`.
+and timings (size differences by kind, missing entries that are extra
+hard links), and paths only with `--show`.
 
 ### Models and downloads
 

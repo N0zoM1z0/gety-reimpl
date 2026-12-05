@@ -104,10 +104,15 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
   Further gains in `gy-infer`: element-wise chains (~22 % of a
   recognition run) fused into the preceding convolutions, the 1×1
   convolution GEMMs (~60 %), the 120 → 18 385 projection (~10 %).
-- **NTFS volume sources live**: the MFT/USN path is unit-tested on an
-  `mkntfs` image but has not run on a real volume (needs elevation or the
-  `gy-service` broker); `gy dev ntfs-check` runs it on a live drive and
-  reports (`docs/usage.md`), waiting for an elevated run.
+- **NTFS hard links**: the index keeps one name per MFT record, so the
+  other links of a hard-linked file are missing (on C: all 3 404 files
+  under Program Files the MFT index lacked were extra links of WinSxS
+  and WindowsApps files, which the built-in filter excludes anyway). A
+  user's document with a second link elsewhere is found under one name.
+  Live check of 2026-12-05 (`gy dev ntfs-check`, elevated): C: 1.37 M
+  records read in 1.4–2.9 s (catalog 12 MB), D: 0.86 M in 1.3 s; the
+  USN journal test passed (create, rename, move, modify, delete); after
+  the extension-record size fix, sizes match for every indexed file.
 - **MCP compatibility** has not been checked with the reference's own
   `mcp-proxy.exe` against our server.
 - **Semantic parity** stops at float noise (document sets Jaccard 0.94);

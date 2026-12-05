@@ -72,7 +72,8 @@ arXiv papers as PDF (six fields, 504 MB with figures, ~50–150 KB of text
 each), 40 public-domain books as plain text (Project Gutenberg, 30 MB,
 up to 3.2 MB each) and 20 000 synthetic notes; 27 queries (paper topics,
 phrases from the books, multi-word mostly). Downloaded for local tests
-only, never committed.
+only (`tools/bench/fetch_real.py`), never committed; assembled as
+`papers/`, `books/` and `notes/` (`gen_bulk.py OUT/notes 20000 11`).
 
 | Metric | First run | After the fixes below |
 | --- | ---: | ---: |
