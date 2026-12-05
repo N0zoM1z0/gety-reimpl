@@ -11,27 +11,40 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Plain-text extraction for text and Markdown files (used until a richer
-/// extractor is wired in).
-struct PlainText;
+/// Text extraction through `gy-extract`.
+struct FileExtractor {
+    opts: gy_extract::Options,
+}
 
-impl Extractor for PlainText {
+impl Extractor for FileExtractor {
     fn extract(&self, path: &Path, ty: gy_catalog::FileType) -> Result<Extracted, String> {
-        use gy_catalog::FileType as T;
-        match ty {
-            T::Text | T::Markdown | T::Html => {
-                let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-                let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-                Ok(Extracted { text, markdown: ty != T::Text, pages: Vec::new() })
-            }
-            _ => Err(format!("no extractor for {ty}")),
+        if ty == gy_catalog::FileType::Image {
+            // Images have no text until OCR runs; they stay searchable by name.
+            return Ok(Extracted::default());
         }
+        let ex = gy_extract::extract_file(path, &self.opts).map_err(|e| e.to_string())?;
+        Ok(Extracted {
+            markdown: ex.format == gy_extract::ContentFormat::Markdown,
+            pages: ex.pages.iter().map(|p| p.range.clone()).collect(),
+            text: ex.text,
+        })
     }
 }
 
+/// Where a PDFium library may be: `GY_PDFIUM`, next to the executable, or
+/// in the profile's runtime folder.
+fn pdfium_path(paths: &Paths) -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("GY_PDFIUM") {
+        return Some(p.into());
+    }
+    let dir = paths.data.join("runtime").join("pdfium");
+    dir.is_dir().then_some(dir)
+}
+
 /// The engines available in this build.
-pub fn parts(_paths: &Paths) -> std::io::Result<Parts> {
-    Ok(Parts { extractor: Some(Arc::new(PlainText)), content: None, semantic: None })
+pub fn parts(paths: &Paths) -> std::io::Result<Parts> {
+    let opts = gy_extract::Options { pdfium: pdfium_path(paths), ..Default::default() };
+    Ok(Parts { extractor: Some(Arc::new(FileExtractor { opts })), content: None, semantic: None })
 }
 
 /// Open the default profile and run every front door until `gy stop`.

@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 gy-catalog.workspace = true
 gy-host.workspace = true
+gy-extract.workspace = true
 serde_json = "1"
 
 [lints]
