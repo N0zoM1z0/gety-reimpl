@@ -786,7 +786,13 @@ impl Engine {
                         s.index(id as u64, &title, &ex.text, policy.semantic);
                     }
                 }
-                if self.deep_enabled(ty) { DocState::AwaitingDeep } else { DocState::FastComplete }
+                match self.deep_enabled(ty) {
+                    // Nothing left for the deep pass (a PDF with a text
+                    // layer on every page): complete without queueing it.
+                    true if !self.extractor.as_ref().is_some_and(|x| x.wants_deep(ty, ex)) => DocState::FullComplete,
+                    true => DocState::AwaitingDeep,
+                    false => DocState::FastComplete,
+                }
             }
             Err(_) => {
                 if let Some(c) = &self.content {
@@ -844,7 +850,9 @@ impl Engine {
         };
         let (Some(ty), Some(x)) = (ty, &self.extractor) else { return };
         let state = match x.extract_deep(Path::new(&path), ty) {
-            Ok(ex) => {
+            // Nothing new: the fast text (and its vectors) stand.
+            Ok(None) => DocState::FullComplete,
+            Ok(Some(ex)) => {
                 if let Some(c) = &self.content
                     && let Err(err) = c.upsert_paged(id as u64, &ex.text, ex.markdown, &ex.page_starts())
                 {

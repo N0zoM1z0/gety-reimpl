@@ -93,13 +93,15 @@ impl OcrEngine {
         Ok(gy_ocr::text_of(&lines))
     }
 
-    /// `fast` (the PDF's text-layer extraction) with the pages that have no
-    /// text layer replaced by their recognised text.
-    pub fn pdf_text(&self, path: &Path, opts: &gy_extract::Options, fast: Extracted) -> Result<Extracted, String> {
+    /// The PDF's text-layer extraction (`fast`, run only when needed) with
+    /// the pages that have no text layer replaced by their recognised text;
+    /// `None` when every page has one (nothing to add).
+    pub fn pdf_text(&self, path: &Path, opts: &gy_extract::Options, fast: impl FnOnce() -> Result<Extracted, String>) -> Result<Option<Extracted>, String> {
         let pages = gy_extract::textless_pages(path, opts, SCANNED_PAGE_CHARS, MAX_SCANNED_PAGES).map_err(|e| e.to_string())?;
         if pages.is_empty() {
-            return Ok(fast);
+            return Ok(None);
         }
+        let fast = fast()?;
         let ocr = self.get()?;
         let mut recognised = std::collections::HashMap::new();
         for p in pages {
@@ -108,8 +110,19 @@ impl OcrEngine {
             let text = gy_ocr::text_of(&ocr.recognize(&img).map_err(|e| e.to_string())?);
             recognised.insert(p as usize, text);
         }
-        Ok(splice_pages(&fast, &recognised))
+        Ok(Some(splice_pages(&fast, &recognised)))
     }
+}
+
+/// Whether a PDF's fast extraction may have a page without a text layer
+/// (fewer than [`SCANNED_PAGE_CHARS`] non-blank characters): pages are
+/// joined by separators, so a page's range holds just its own text. A text
+/// at the size cap may have lost pages: assume so.
+pub fn has_textless_page(fast: &Extracted, max_bytes: usize) -> bool {
+    if fast.pages.is_empty() || fast.text.len() + 4096 >= max_bytes {
+        return true;
+    }
+    fast.pages.iter().any(|r| fast.text.get(r.clone()).is_none_or(|t| t.chars().filter(|c| !c.is_whitespace()).take(SCANNED_PAGE_CHARS).count() < SCANNED_PAGE_CHARS))
 }
 
 /// Rebuild a page-structured text, replacing the pages (1-based) in
@@ -159,6 +172,19 @@ fn spawn_reaper(state: Weak<Mutex<State>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn textless_pages_are_seen_in_the_fast_text() {
+        let full = Extracted { text: "A first page with text.\n\nA second page with text.".into(), markdown: false, pages: vec![0..23, 25..49] };
+        assert!(!has_textless_page(&full, 1 << 20));
+        // At the size cap pages may be missing.
+        assert!(has_textless_page(&full, 64));
+        let scanned = Extracted { pages: vec![0..23, 25..25, 25..49], ..full.clone() };
+        assert!(has_textless_page(&scanned, 1 << 20));
+        let short = Extracted { text: "A first page with text.\n\n- 2 -".into(), markdown: false, pages: vec![0..23, 25..30] };
+        assert!(has_textless_page(&short, 1 << 20));
+        assert!(has_textless_page(&Extracted::default(), 1 << 20));
+    }
 
     #[test]
     fn scanned_pages_are_spliced_in() {

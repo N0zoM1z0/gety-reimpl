@@ -69,14 +69,21 @@ impl Extractor for FileExtractor {
         ocr && matches!(ty, gy_catalog::FileType::Image | gy_catalog::FileType::Pdf)
     }
 
-    fn extract_deep(&self, path: &Path, ty: gy_catalog::FileType) -> Result<Extracted, String> {
+    fn wants_deep(&self, ty: gy_catalog::FileType, fast: &Extracted) -> bool {
         match ty {
-            gy_catalog::FileType::Image => Ok(Extracted { text: self.ocr.image_text(path)?, ..Extracted::default() }),
+            gy_catalog::FileType::Pdf => ocr::has_textless_page(fast, self.opts.max_bytes),
+            _ => true,
+        }
+    }
+
+    fn extract_deep(&self, path: &Path, ty: gy_catalog::FileType) -> Result<Option<Extracted>, String> {
+        match ty {
+            gy_catalog::FileType::Image => Ok(Some(Extracted { text: self.ocr.image_text(path)?, ..Extracted::default() })),
             gy_catalog::FileType::Pdf => {
-                let fast = self.extract(path, ty)?;
-                self.ocr.pdf_text(path, &self.opts, fast)
+                self.ensure_pdfium();
+                self.ocr.pdf_text(path, &self.opts, || self.extract(path, ty))
             }
-            _ => self.extract(path, ty),
+            _ => self.extract(path, ty).map(Some),
         }
     }
 

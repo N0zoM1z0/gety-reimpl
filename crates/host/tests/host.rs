@@ -196,7 +196,9 @@ fn custom_connector_documents() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// Fast pass: nothing for images; deep pass: "recognised" text.
+/// Fast pass: nothing for images; deep pass: "recognised" text. Text
+/// files have a deep pass too, wanted only when they mention it, which
+/// adds nothing.
 struct OcrExtractor;
 impl Extractor for OcrExtractor {
     fn extract(&self, path: &Path, ty: gy_catalog::FileType) -> Result<Extracted, String> {
@@ -206,10 +208,13 @@ impl Extractor for OcrExtractor {
         TextExtractor.extract(path, ty)
     }
     fn has_deep(&self, ty: gy_catalog::FileType, ocr: bool) -> bool {
-        ocr && ty == gy_catalog::FileType::Image
+        ocr && matches!(ty, gy_catalog::FileType::Image | gy_catalog::FileType::Text)
     }
-    fn extract_deep(&self, _path: &Path, _ty: gy_catalog::FileType) -> Result<Extracted, String> {
-        Ok(Extracted { text: "a nebula over the harbour".into(), ..Default::default() })
+    fn wants_deep(&self, ty: gy_catalog::FileType, fast: &Extracted) -> bool {
+        ty != gy_catalog::FileType::Text || fast.text.contains("deep")
+    }
+    fn extract_deep(&self, _path: &Path, ty: gy_catalog::FileType) -> Result<Option<Extracted>, String> {
+        Ok((ty == gy_catalog::FileType::Image).then(|| Extracted { text: "a nebula over the harbour".into(), ..Default::default() }))
     }
 }
 
@@ -221,14 +226,16 @@ fn deep_pass_waits_for_resume_and_adds_text() {
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::write(docs.join("photo.png"), b"not really a png").unwrap();
     std::fs::write(docs.join("notes.txt"), "plain notes").unwrap();
+    std::fs::write(docs.join("layered.txt"), "a deep layer").unwrap();
     let parts = Parts { extractor: Some(Arc::new(OcrExtractor)), content: Some(Arc::new(MemIndex::default())), semantic: None };
     let e = Engine::open(Paths::at(base.join("profile")), parts).unwrap();
     e.start_workers(1);
     e.dispatch(&json!({"method": "index.pause"}));
     e.add_source(&docs.to_string_lossy(), None).unwrap();
     assert!(e.wait_idle(Duration::from_secs(10)));
+    // notes.txt needs no deep pass; the photo and layered.txt wait for it.
     let st = e.dispatch(&json!({"method": "status"}));
-    assert_eq!(st["result"]["indexing"]["awaiting_deep"], 1, "{st}");
+    assert_eq!(st["result"]["indexing"]["awaiting_deep"], 2, "{st}");
     assert_eq!(st["result"]["indexing"]["complete"], false);
     let r = e.dispatch(&json!({"method": "search", "params": {"query": "nebula", "semantic": false}}));
     assert_eq!(r["result"]["total_count"], 0, "{r}");
@@ -240,6 +247,9 @@ fn deep_pass_waits_for_resume_and_adds_text() {
     let r = e.dispatch(&json!({"method": "search", "params": {"query": "nebula", "semantic": false}}));
     assert_eq!(r["result"]["total_count"], 1, "{r}");
     assert_eq!(r["result"]["results"][0]["title"]["text"], "photo.png");
+    // A deep pass that adds nothing keeps the fast text.
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "layer", "semantic": false, "match_scope": ["content"]}}));
+    assert_eq!(r["result"]["total_count"], 1, "{r}");
 
     // Switching OCR off leaves finished documents alone and stops queueing.
     e.dispatch(&json!({"method": "config.set", "params": {"key": "general.ocr.enabled", "value": "false"}}));

@@ -33,10 +33,19 @@ pub trait Extractor: Send + Sync {
         let _ = (ty, ocr);
         false
     }
-    /// The deep pass: the document's whole text, recognised text included.
-    /// Runs on a low-priority worker that pauses with AI indexing.
-    fn extract_deep(&self, path: &Path, ty: FileType) -> Result<Extracted, String> {
-        self.extract(path, ty)
+    /// Whether the fast pass's result `fast` leaves work for the deep pass
+    /// (a PDF whose every page has a text layer does not); asked only when
+    /// [`has_deep`](Self::has_deep) is true.
+    fn wants_deep(&self, ty: FileType, fast: &Extracted) -> bool {
+        let _ = (ty, fast);
+        true
+    }
+    /// The deep pass: the document's whole text, recognised text included;
+    /// `None` when it adds nothing to the fast pass's text (the index and
+    /// vectors are then left as they are). Runs on a low-priority worker
+    /// that pauses with AI indexing.
+    fn extract_deep(&self, path: &Path, ty: FileType) -> Result<Option<Extracted>, String> {
+        self.extract(path, ty).map(Some)
     }
 }
 
