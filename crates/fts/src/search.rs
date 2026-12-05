@@ -24,7 +24,7 @@ pub const K1: f64 = 1.2;
 pub const B: f64 = 0.75;
 
 /// Threads scoring sources (segments) in parallel.
-const SEARCH_THREADS: usize = 4;
+pub(crate) const SEARCH_THREADS: usize = 4;
 /// Postings below which a query is scored on the calling thread.
 const PARALLEL_POSTINGS: u64 = 1 << 16;
 

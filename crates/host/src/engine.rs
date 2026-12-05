@@ -170,6 +170,8 @@ pub struct Engine {
     /// Searches answered since the heap was last trimmed, and when the
     /// last one finished (`Instant` as milliseconds since `born`).
     pub(crate) searches_untrimmed: AtomicU64,
+    /// A content-index maintenance thread is running.
+    maintaining: Arc<AtomicBool>,
     pub(crate) last_search_ms: AtomicU64,
     born: Instant,
     errors: Mutex<Vec<(String, String)>>,
@@ -224,6 +226,7 @@ impl Engine {
             generation: AtomicU64::new(1),
             saved_generation: AtomicU64::new(1),
             searches_untrimmed: AtomicU64::new(0),
+            maintaining: Arc::new(AtomicBool::new(false)),
             last_search_ms: AtomicU64::new(0),
             born: Instant::now(),
             errors: Mutex::new(Vec::new()),
@@ -881,6 +884,32 @@ impl Engine {
         self.bump();
     }
 
+    /// Merge the content index's segments on a background-priority thread
+    /// (one at a time; a later call while it runs is dropped). Each commit
+    /// adds a segment and deletions only mark documents, so without this a
+    /// long-running host searches ever more segments.
+    fn maintain_content(&self) {
+        let Some(c) = self.content.clone() else { return };
+        if self.maintaining.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let flag = self.maintaining.clone();
+        let spawned = std::thread::Builder::new().name("gy-maintain".into()).spawn(move || {
+            lower_thread_priority();
+            let t = Instant::now();
+            match c.maintain() {
+                Ok(()) if t.elapsed() > Duration::from_secs(1) => log(&format!("content index maintained in {:.1} s", t.elapsed().as_secs_f64())),
+                Ok(()) => {}
+                Err(e) => log(&format!("content index maintenance failed: {e}")),
+            }
+            trim_heap();
+            flag.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.maintaining.store(false, Ordering::SeqCst);
+        }
+    }
+
     fn housekeeping(&self) {
         let mut last_save = Instant::now();
         while !self.stopping.load(Ordering::SeqCst) {
@@ -891,8 +920,11 @@ impl Engine {
                 self.save();
                 last_save = Instant::now();
                 if idle && !self.reconciling.load(Ordering::SeqCst) {
-                    // A burst of indexing is over: hand the freed heap back.
+                    // A burst of indexing is over: hand the freed heap back,
+                    // merge the small segments it left and purge deleted
+                    // documents.
                     trim_heap();
+                    self.maintain_content();
                 }
             }
             // Searches over large documents free big buffers on several

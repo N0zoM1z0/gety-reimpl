@@ -225,6 +225,10 @@ const MERGE_RATIO: f64 = 2.0;
 const MERGE_FLOOR: f64 = (2 << 20) as f64;
 /// Segments with at least this fraction of deleted documents are rewritten.
 const PURGE_RATIO: f64 = 0.2;
+/// Merges stop growing a segment past a share of the index (one per
+/// search thread, so large queries keep scoring segments in parallel) or
+/// this size, whichever is larger.
+const MERGE_CAP_MIN: f64 = (32 << 20) as f64;
 
 enum Kind {
     Disk(Arc<Segment>),
@@ -859,6 +863,32 @@ fn write_buffer(path: &Path, m: &MemSegment, dead: &Bitmap) -> io::Result<Option
 type MergeInput = (u64, Arc<Segment>, Bitmap);
 
 /// Pick segments to merge (in source order), or one to purge.
+/// The segments to merge, as a range of `sizes` (ascending): the first run
+/// of at least two in which each is at most [`MERGE_RATIO`] times the sum
+/// of the smaller ones and which stays within `cap`; a segment too large
+/// for the run so far starts a new one, segments of `cap` or more are left
+/// alone.
+fn merge_run(sizes: &[f64], cap: f64) -> Option<std::ops::Range<usize>> {
+    let (mut start, mut acc) = (0, 0.0);
+    let mut run = None;
+    for (i, &s) in sizes.iter().enumerate() {
+        if s >= cap {
+            break;
+        }
+        if i > start && (s > MERGE_RATIO * acc || acc + s > cap) {
+            if i - start >= 2 {
+                break;
+            }
+            (start, acc) = (i, 0.0);
+        }
+        acc += s;
+        if i + 1 - start >= 2 {
+            run = Some(start..i + 1);
+        }
+    }
+    run
+}
+
 fn choose_merge(g: &Inner) -> Option<Vec<MergeInput>> {
     let mut segs: Vec<(f64, f64, &Source, &Arc<Segment>)> = g
         .sources
@@ -873,24 +903,9 @@ fn choose_merge(g: &Inner) -> Option<Vec<MergeInput>> {
         })
         .collect();
     segs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // The first run of at least two segments (smallest first) in which each
-    // is at most MERGE_RATIO times the sum of the smaller ones; a segment
-    // too large for the run so far starts a new one.
-    let (mut start, mut acc) = (0, 0.0);
-    let mut run = None;
-    for (i, s) in segs.iter().enumerate() {
-        if i > start && s.0 > MERGE_RATIO * acc {
-            if i - start >= 2 {
-                break;
-            }
-            (start, acc) = (i, 0.0);
-        }
-        acc += s.0;
-        if i + 1 - start >= 2 {
-            run = Some(start..i + 1);
-        }
-    }
-    let mut chosen: Vec<&Source> = if let Some(r) = run {
+    let sizes: Vec<f64> = segs.iter().map(|s| s.0).collect();
+    let cap = (sizes.iter().sum::<f64>() / search::SEARCH_THREADS as f64).max(MERGE_CAP_MIN);
+    let mut chosen: Vec<&Source> = if let Some(r) = merge_run(&sizes, cap) {
         segs[r].iter().map(|s| s.2).collect()
     } else {
         match segs.iter().find(|s| s.1 >= PURGE_RATIO) {
@@ -992,5 +1007,19 @@ mod tests {
     #[test]
     fn index_is_send_and_sync() {
         assert_send_sync::<Index>();
+    }
+
+    #[test]
+    fn merges_stay_below_the_cap() {
+        const M: f64 = (1 << 20) as f64;
+        // Small segments merge together.
+        assert_eq!(merge_run(&[2.0 * M, 2.0 * M, 2.0 * M, 40.0 * M], 32.0 * M), Some(0..3));
+        // Not past the cap: the run ends before it.
+        assert_eq!(merge_run(&[10.0 * M, 12.0 * M, 15.0 * M], 32.0 * M), Some(0..2));
+        // Segments at the cap are left alone, even two of them.
+        assert_eq!(merge_run(&[40.0 * M, 40.0 * M], 32.0 * M), None);
+        assert_eq!(merge_run(&[2.0 * M, 40.0 * M, 40.0 * M], 32.0 * M), None);
+        // A too-large next segment starts a new run.
+        assert_eq!(merge_run(&[2.0 * M, 20.0 * M, 20.0 * M], 64.0 * M), Some(1..3));
     }
 }
