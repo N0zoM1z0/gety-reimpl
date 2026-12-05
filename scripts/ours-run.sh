@@ -5,24 +5,32 @@ set -euo pipefail
 # tools/oracle/queries.txt in the reference's format (build/ours/ours.jsonl),
 # for tools/oracle/compare.py.
 #
-# Usage: ./scripts/ours-run.sh [--semantic] [-n N]
+# Usage: ./scripts/ours-run.sh [--semantic] [-n N] [--corpus NAME] [--queries FILE] [--match-scope S] [--out NAME]
 # A private profile in build/ours/home is used and removed afterwards.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 SEM=0
 LIMIT=50
+CORPUS_NAME=gy-oracle-corpus
+QUERIES=tools/oracle/queries.txt
+SCOPE=()
+NAME=ours
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --semantic) SEM=1 ;;
     -n) LIMIT="$2"; shift ;;
+    --corpus) CORPUS_NAME="$2"; shift ;;
+    --queries) QUERIES="$2"; shift ;;
+    --match-scope) SCOPE=(--match-scope "$2"); shift ;;
+    --out) NAME="$2"; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
 
 WINTEMP="$(cmd.exe /c 'echo %TEMP%' 2>/dev/null </dev/null | tr -d '\r')"
-CORPUS="$(wslpath -u "${WINTEMP}")/gy-oracle-corpus"
+CORPUS="$(wslpath -u "${WINTEMP}")/${CORPUS_NAME}"
 [[ -d "${CORPUS}" ]] || python3 -I tools/oracle/gen_corpus.py "${CORPUS}"
 
 cargo build --release -p gy-cli
@@ -42,11 +50,11 @@ done
 sleep 1
 flag=(--no-semantic-search)
 [[ ${SEM} == 1 ]] && flag=()
-: >build/ours/ours.jsonl
+: >"build/ours/${NAME}.jsonl"
 while IFS= read -r q; do
   [[ -z "${q// }" || "${q}" == \#* ]] && continue
-  "${GY}" --json search "${q}" -n "${LIMIT}" "${flag[@]}" |
+  "${GY}" --json search "${q}" -n "${LIMIT}" "${flag[@]}" "${SCOPE[@]}" |
     python3 -I -c 'import json,sys; q=sys.argv[1]; s=sys.argv[2]=="1"; print(json.dumps({"query": q, "semantic": s, "response": json.load(sys.stdin)}, ensure_ascii=False))' "${q}" "${SEM}" \
-    >>build/ours/ours.jsonl
-done <tools/oracle/queries.txt
-echo "wrote build/ours/ours.jsonl ($(wc -l <build/ours/ours.jsonl) lines)"
+    >>"build/ours/${NAME}.jsonl"
+done <"${QUERIES}"
+echo "wrote build/ours/${NAME}.jsonl ($(wc -l <"build/ours/${NAME}.jsonl") lines)"

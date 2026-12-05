@@ -133,12 +133,21 @@ tokenizer registered with apsw; terms and per-document sizes only):
   `budget`). All 41 recorded queries reproduce the reference's matching
   document sets.
 - **Ranking:** FTS5 BM25 (k1 1.2, b 0.75, FTS5's clamped idf) with the
-  document length in tokens reproduces every single-term content ranking
-  and 9 of 17 multi-term ones — 25 of the 33 non-empty lexical lists, 99.2 % of
-  pairwise orders (`crates/fts/tests/parity.rs`); the rest
-  differs slightly in how terms are weighted against each other
-  (the reference also registers `bm25_v2` and `min_interval_rank`
-  auxiliary functions; a proximity bonus did not explain the remainder).
+  document length in tokens reproduces every single-term content ranking.
+  On top of it the reference rewards query terms that occur close
+  together: a probe of equal-length documents with controlled term
+  frequencies (`tools/oracle/probe_bm25.py`, content-only scope, fresh
+  profile) shows documents with two adjacent query terms out-ranking
+  higher-BM25 single-term documents. An additive bonus of
+  `0.38 · (m − 1) / gap` (m distinct query terms present, gap = smallest
+  token window holding one of each) reproduces every two-term ordering of
+  the probe (11 of 13 lists end to end; three-term lists still differ) and
+  is what gety-reimpl applies to the best 200 BM25 candidates. Word order
+  does not matter. On the oracle corpus the full lexical lists agree on
+  sets 41/41 and on order 26/41 — the rest come from title-score ties,
+  which the reference orders inconsistently between runs, and from the
+  multi-term weighting not fully explained yet (the reference registers
+  `bm25_v2` and `min_interval_rank` auxiliary functions).
 - **Snippets:** one or two per result, word-aligned windows of at most
   ~160 UTF-16 units around the best cluster of matches, Markdown heading
   markers removed.

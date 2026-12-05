@@ -77,6 +77,47 @@ impl Query {
     }
 }
 
+/// Proximity of a query's terms in `text`: the number of distinct query
+/// terms that occur and the smallest token window containing one
+/// occurrence of each of them (`None` when fewer than two occur).
+pub fn min_interval(text: &str, q: &Query) -> (usize, Option<usize>) {
+    let terms = q.terms();
+    let mut pos: Vec<Vec<usize>> = vec![Vec::new(); terms.len()];
+    let mut buf = String::new();
+    let mut i = 0usize;
+    crate::for_each_token(text, &mut buf, |t, _, _| {
+        for (k, qt) in terms.iter().enumerate() {
+            if if qt.prefix { t.starts_with(qt.text.as_str()) } else { t == qt.text } {
+                pos[k].push(i);
+            }
+        }
+        i += 1;
+    });
+    let lists: Vec<&Vec<usize>> = pos.iter().filter(|p| !p.is_empty()).collect();
+    if lists.len() < 2 {
+        return (lists.len(), None);
+    }
+    let mut ptr = vec![0usize; lists.len()];
+    let mut best = usize::MAX;
+    loop {
+        let (mut lo, mut hi, mut lo_k) = (usize::MAX, 0, 0);
+        for (k, l) in lists.iter().enumerate() {
+            let v = l[ptr[k]];
+            if v < lo {
+                lo = v;
+                lo_k = k;
+            }
+            hi = hi.max(v);
+        }
+        best = best.min(hi - lo);
+        ptr[lo_k] += 1;
+        if ptr[lo_k] >= lists[lo_k].len() {
+            break;
+        }
+    }
+    (lists.len(), Some(best))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +142,14 @@ mod tests {
         assert_eq!(shape("Café"), vec![vec![("cafe".into(), true)]]);
         assert!(Query::parse("  ... ").is_empty());
         assert_eq!(Query::parse("x y x").terms().len(), 3); // the trailing x is a prefix term
+    }
+
+    #[test]
+    fn proximity() {
+        let q = Query::parse("alpha charlie");
+        assert_eq!(min_interval("alpha alpha charlie charlie zz", &q), (2, Some(1)));
+        assert_eq!(min_interval("alpha bravo charlie", &q), (2, Some(2)));
+        assert_eq!(min_interval("alpha only", &q), (1, None));
+        assert_eq!(min_interval("charlie x x alpha x charlie alpha", &q), (2, Some(1)));
     }
 }

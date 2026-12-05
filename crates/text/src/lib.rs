@@ -23,7 +23,7 @@ mod fold;
 mod query;
 
 pub use fold::{fold_char, fold_into, fold_str};
-pub use query::{Query, QueryTerm, STOP_WORDS};
+pub use query::{Query, QueryTerm, STOP_WORDS, min_interval};
 
 /// Character classes of the tokenizer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

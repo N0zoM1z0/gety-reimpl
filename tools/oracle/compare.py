@@ -18,7 +18,7 @@ import sys
 
 def key(path):
     p = (path or "").replace("\\", "/").lower()
-    i = p.find("gy-oracle-corpus/")
+    i = p.find("/gy-")
     return p[i:] if i >= 0 else p
 
 

@@ -32,6 +32,10 @@ impl Extractor for FileExtractor {
     }
 }
 
+/// Candidates re-ranked with the proximity bonus.
+const PROXIMITY_RERANK: usize = 200;
+const PROXIMITY_WEIGHT: f64 = 0.38;
+
 /// The full-text index (`gy-fts`) behind the host's content trait.
 struct Fts(gy_fts::Index);
 
@@ -47,7 +51,24 @@ impl ContentIndex for Fts {
     }
     fn search(&self, q: &gy_text::Query, filter: &dyn Fn(u64) -> bool, limit: usize) -> (Vec<(u64, f64)>, usize) {
         let (hits, total) = self.0.search(q, filter, limit);
-        (hits.into_iter().map(|h| (h.key, h.score)).collect(), total)
+        let mut hits: Vec<(u64, f64)> = hits.into_iter().map(|h| (h.key, h.score)).collect();
+        // Proximity bonus measured on the reference: documents where m ≥ 2
+        // query terms occur close together gain 0.38·(m−1)/gap over their
+        // BM25 (a probe with equal-length documents reproduces every
+        // two-term ordering with it). Positions are not indexed, so only
+        // the best BM25 candidates are re-tokenised and re-ranked.
+        if q.terms().len() >= 2 {
+            for h in hits.iter_mut().take(PROXIMITY_RERANK) {
+                if let Some((text, _)) = self.0.content(h.0)
+                    && let (m, Some(gap)) = gy_text::min_interval(&text, q)
+                    && gap > 0
+                {
+                    h.1 += PROXIMITY_WEIGHT * (m - 1) as f64 / gap as f64;
+                }
+            }
+            hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        }
+        (hits, total)
     }
     fn snippets(&self, key: u64, q: &gy_text::Query, max: usize) -> Vec<Snippet> {
         self.0
