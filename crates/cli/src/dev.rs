@@ -193,6 +193,7 @@ mod ntfs_check {
         }
         let (mut walked, mut unreadable, mut other_types) = (0usize, 0usize, 0usize);
         let (mut matched, mut missing, mut size_diff, mut kind_diff) = (0usize, 0usize, 0usize, 0usize);
+        let mut missing_links = 0usize;
         let mut size_kinds: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
         let mut examples: Vec<String> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -218,8 +219,12 @@ mod ntfs_check {
                 match from_mft.get(&key) {
                     None => {
                         missing += 1;
+                        let links = if ft.is_dir() { None } else { gy_ntfs::win::link_count(&p) };
+                        if links.is_some_and(|n| n > 1) {
+                            missing_links += 1;
+                        }
                         if show && examples.len() < 20 {
-                            examples.push(format!("missing in the MFT index: {}", p.display()));
+                            examples.push(format!("missing in the MFT index ({} links): {}", links.map_or("?".into(), |n| n.to_string()), p.display()));
                         }
                     }
                     Some(&(d, _, _)) if d != ft.is_dir() => kind_diff += 1,
@@ -257,6 +262,7 @@ mod ntfs_check {
             "unreadable_folders": unreadable,
             "matched": matched,
             "missing_in_mft": missing,
+            "missing_hard_links": missing_links,
             "size_differs": size_diff,
             "size_differs_by_kind": size_kinds,
             "kind_differs": kind_diff,

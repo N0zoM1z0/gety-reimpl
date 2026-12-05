@@ -172,3 +172,19 @@ pub fn cancel_io(vol: &File) {
     // SAFETY: cancels all I/O issued on this handle; harmless if none.
     unsafe { CancelIoEx(vol.as_raw_handle() as _, std::ptr::null()) };
 }
+
+/// Number of hard links of the file at `path` (`None` when it cannot be
+/// opened). The index keeps one name per MFT record: the other links of a
+/// file with several are not in it.
+pub fn link_count(path: &std::path::Path) -> Option<u32> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path).ok()?;
+    // SAFETY: a zeroed plain-data struct filled by the call on our handle.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        (GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) != 0).then_some(info.nNumberOfLinks)
+    }
+}
