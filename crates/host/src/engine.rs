@@ -199,6 +199,11 @@ impl Engine {
         let pause_live = pause.paused && pause.until.is_none_or(|u| (crate::now_unix() as u64) < u);
         let mut catalog = Catalog::load(&paths.catalog()).unwrap_or_default();
         catalog.set_policies(&settings.policies());
+        // Queued embeddings read their text back from the content index.
+        if let (Some(sem), Some(content)) = (&parts.semantic, &parts.content) {
+            let content = content.clone();
+            sem.set_text_source(Arc::new(move |k| content.content(k).map(|(t, _)| t)));
+        }
         let e = Arc::new_cyclic(|me| Engine {
             me: me.clone(),
             paths,
@@ -439,8 +444,11 @@ impl Engine {
                 .map(|d| (d, cat.name(d).to_string(), cat.kind(d).is_some_and(|k| policies.get(k).semantic)))
                 .collect()
         };
+        let lazy = sem.reads_text();
         for (d, title, full) in docs {
-            let text = content.content(d as u64).map(|(t, _)| t).unwrap_or_default();
+            // Read the text now only when the index cannot read it later:
+            // this may be every document of the index.
+            let text = if lazy || !full { String::new() } else { content.content(d as u64).map(|(t, _)| t).unwrap_or_default() };
             sem.index(d as u64, &title, &text, full);
         }
     }

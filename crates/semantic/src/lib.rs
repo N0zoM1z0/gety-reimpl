@@ -57,7 +57,8 @@ struct Loaded {
 
 struct Job {
     title: String,
-    text: String,
+    /// `None`: read from the text source when the job runs.
+    text: Option<String>,
     full: bool,
 }
 
@@ -67,7 +68,10 @@ pub struct Semantic {
     loader: Loader,
     model: Mutex<Option<Loaded>>,
     load_error: Mutex<Option<String>>,
+    /// Keys in order (possibly stale: a key without a job is skipped) and
+    /// their jobs.
     queue: Mutex<(VecDeque<u64>, HashMap<u64, Job>)>,
+    text_source: std::sync::OnceLock<gy_host::plug::TextSource>,
     wake: Condvar,
     splitter: TextSplitter,
     paused: AtomicBool,
@@ -89,6 +93,7 @@ impl Semantic {
             model: Mutex::new(None),
             load_error: Mutex::new(None),
             queue: Mutex::new((VecDeque::new(), HashMap::new())),
+            text_source: std::sync::OnceLock::new(),
             wake: Condvar::new(),
             splitter: TextSplitter::new(),
             paused: AtomicBool::new(false),
@@ -161,12 +166,21 @@ impl Semantic {
 
     /// Embed and store one document.
     fn process(&self, key: u64, job: Job) -> Result<(), String> {
+        let text = match (job.full, job.text) {
+            (false, _) => String::new(),
+            (true, Some(t)) => t,
+            (true, None) => match self.text_source.get().map(|src| src(key)) {
+                Some(Some(t)) => t,
+                // Gone from the content index since it was queued.
+                _ => return Ok(()),
+            },
+        };
         let (chunks, texts): (Vec<(Field, gy_embed::Chunk)>, Vec<String>) = self.with_model(|tok, _| {
-            let fcs = self.splitter.document_chunks(tok, &job.title, &job.text, job.full);
+            let fcs = self.splitter.document_chunks(tok, &job.title, &text, job.full);
             let texts = fcs
                 .iter()
                 .map(|fc| {
-                    let src = if fc.field == Field::Title { &job.title } else { &job.text };
+                    let src = if fc.field == Field::Title { &job.title } else { &text };
                     format!("{}{}", gy_embed::PASSAGE_PREFIX, &src[fc.chunk.start..fc.chunk.end])
                 })
                 .collect();
@@ -214,9 +228,12 @@ fn worker(me: Weak<Semantic>) {
                 }
                 if !s.paused.load(Ordering::SeqCst)
                     && let Some(k) = q.0.pop_front()
-                    && let Some(job) = q.1.remove(&k)
                 {
-                    break Some((k, job));
+                    match q.1.remove(&k) {
+                        Some(job) => break Some((k, job)),
+                        // Deleted while queued.
+                        None => continue,
+                    }
                 }
                 let (g, t) = s.wake.wait_timeout(q, Duration::from_secs(5)).unwrap();
                 q = g;
@@ -251,20 +268,27 @@ fn worker(me: Weak<Semantic>) {
 
 impl SemanticIndex for Semantic {
     fn index(&self, key: u64, title: &str, text: &str, full: bool) {
+        // Only the title and flags are queued when the text can be read
+        // back: a large backlog would otherwise hold every text in memory.
+        let text = (full && self.text_source.get().is_none()).then(|| text.to_string());
         let mut q = self.queue.lock().unwrap();
-        if q.1.insert(key, Job { title: title.to_string(), text: text.to_string(), full }).is_none() {
+        if q.1.insert(key, Job { title: title.to_string(), text, full }).is_none() {
             q.0.push_back(key);
         }
         self.wake.notify_all();
     }
 
+    fn set_text_source(&self, source: gy_host::plug::TextSource) {
+        let _ = self.text_source.set(source);
+    }
+
+    fn reads_text(&self) -> bool {
+        self.text_source.get().is_some()
+    }
+
     fn delete(&self, key: u64) {
-        {
-            let mut q = self.queue.lock().unwrap();
-            if q.1.remove(&key).is_some() {
-                q.0.retain(|&k| k != key);
-            }
-        }
+        // The key stays in the order queue; the worker skips it.
+        self.queue.lock().unwrap().1.remove(&key);
         let _ = self.store.delete(key);
     }
 
@@ -275,7 +299,7 @@ impl SemanticIndex for Semantic {
     }
 
     fn progress(&self) -> SemanticProgress {
-        let pending = self.queue.lock().unwrap().0.len() as u64;
+        let pending = self.queue.lock().unwrap().1.len() as u64;
         SemanticProgress { done: self.store.counts().0 as u64, pending }
     }
 
@@ -359,6 +383,47 @@ mod tests {
         s.delete(2);
         assert!(s.search("garlic noodle recipe", &|_| true, 30).iter().all(|h| h.0 != 2));
         assert_eq!(s.progress().done, 2);
+        s.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn queued_jobs_read_their_text_back() {
+        let Some(_) = tokenizer() else {
+            eprintln!("skipping: no tokenizer.json");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("gy-sem-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let loader: Loader = Box::new(|| Ok((tokenizer().ok_or("no tokenizer")?, Arc::new(Bow) as Arc<dyn Encoder>)));
+        let s = Semantic::start(&dir, 64, loader, 2).unwrap();
+        let texts: HashMap<u64, String> = [(1, "telescopes observe galaxies and nebulae"), (2, "garlic noodle recipe with ginger"), (3, "deleted")]
+            .into_iter()
+            .map(|(k, t)| (k, t.to_string()))
+            .collect();
+        assert!(!s.reads_text());
+        s.set_text_source(Arc::new(move |k| texts.get(&k).cloned()));
+        assert!(s.reads_text());
+        s.pause(true);
+        // No text is queued; a deleted job and one whose text is gone are skipped.
+        for (k, title) in [(1, "galaxy.md"), (2, "recipe.md"), (3, "deleted.md"), (4, "vanished.md")] {
+            s.index(k, title, "", true);
+        }
+        assert!(s.queue.lock().unwrap().1.values().all(|j| j.text.is_none()));
+        s.delete(3);
+        assert_eq!(s.progress().pending, 3);
+        s.set_boost(true);
+        s.pause(false);
+        for _ in 0..200 {
+            if s.progress().pending == 0 && s.queue.lock().unwrap().0.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(s.progress(), SemanticProgress { done: 2, pending: 0 });
+        assert_eq!(s.search("garlic noodle recipe", &|_| true, 30)[0].0, 2);
+        assert!(!s.contains(3) && !s.contains(4));
         s.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

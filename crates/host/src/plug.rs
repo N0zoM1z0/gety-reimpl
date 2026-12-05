@@ -102,11 +102,25 @@ pub struct SemanticProgress {
     pub pending: u64,
 }
 
+/// Reads a document's stored text by key (the content index).
+pub type TextSource = std::sync::Arc<dyn Fn(u64) -> Option<String> + Send + Sync>;
+
 pub trait SemanticIndex: Send + Sync {
     /// Queue a document's text for chunking and embedding (replacing any
     /// previous version). `full` is false for types whose policy embeds
     /// only a summary chunk.
     fn index(&self, key: u64, title: &str, text: &str, full: bool);
+    /// Where queued documents' text can be read back when their turn
+    /// comes. With one, the queue holds no text (the host passes the text
+    /// it just stored in the content index, under the same key).
+    fn set_text_source(&self, source: TextSource) {
+        let _ = source;
+    }
+    /// Whether [`set_text_source`](Self::set_text_source) took a source:
+    /// `index` then needs no text.
+    fn reads_text(&self) -> bool {
+        false
+    }
     fn delete(&self, key: u64);
     /// Best documents for a query: `(key, similarity)`, best first.
     fn search(&self, query: &str, filter: &(dyn Fn(u64) -> bool + Sync), k: usize) -> Vec<(u64, f32)>;
