@@ -1,0 +1,94 @@
+# 04 — Search Behaviour (measured)
+
+First measurements with the oracle (`scripts/oracle-run.sh`): the
+synthetic corpus of `tools/oracle/gen_corpus.py` (303 files in 9 formats
+under nested folders, English, Chinese, Japanese, Korean, accented Latin,
+code identifiers), the queries of `tools/oracle/queries.txt`, each run with
+and without semantic search, 50 results. Everything here is a hypothesis
+confirmed on that data; the open questions at the end are next.
+
+## What is searchable by default
+
+- Only documents whose type has a text policy are indexed: in this corpus
+  `txt`, `md` and `html` (101 of 303 files). `json`, `csv`, `py`, `rs`,
+  `log`, `xml` and extension-less files get neither a title nor a content
+  entry under the default policies.
+- An empty `.txt` is still found by its title.
+- Folders are stored (`fs:folder` rows) but never returned, and folder
+  names do not match (`drafts`, `final`, `归档` → no results). (`2023` in
+  the query set matches nothing because the generator never writes it;
+  kept as a negative case.)
+- HTML and Markdown are stored as Markdown (`content_format: markdown`),
+  text as plain text.
+
+## Matching
+
+| Observation | Evidence |
+| --- | --- |
+| Case-insensitive | `GALAXY` = `Galaxy` = `galaxy` (same results and scores, lexical) |
+| Diacritics folded both ways | `cafe` = `café` |
+| Prefix matching on terms, in titles and content | `gal`, `budg`, `teles` return exactly the lexical results of `galaxy`, `budget`, `telescope`; title highlights cover only the typed prefix (`budg` → 4 characters) |
+| Underscores split identifiers, camelCase does not | `config` and `parse_config_file` return the same 15 documents; `getUserName` finds 16 documents but `user name` finds none |
+| Content is OR over query terms | `galaxy recipe` (31) ⊇ `galaxy` (17) ∪ `recipe` (18) minus overlap |
+| Titles need every term | `quarterly budget report` matches the title `quarterly budget report.txt` but not `invoice budget notes.md` (that one ranks by content only, although its title highlight shows `budget`) |
+| CJK without spaces is found in content | `星系观测`, `望远镜`, `東京`, `검색` all match content |
+| Some very frequent words find nothing | `the` (in almost every document) → 0 lexical results |
+
+## Score fusion
+
+`match_score` is a weighted **reciprocal-rank fusion** of the three
+retrieval paths:
+
+```text
+score(doc) = 2.0 / rank_title(doc) + 1.0 / rank_content(doc) + 0.7 / rank_semantic(doc)
+```
+
+(a term is absent when the path did not return the document). Every
+complete result list of the run (72 of 72; empty and truncated lists
+excluded) decomposes exactly this way, with each path's ranks forming a
+permutation of 1..n. Examples:
+
+| Query | Document | Ranks (title, content, semantic) | Score |
+| --- | --- | --- | ---: |
+| `galaxy` | `empty galaxy.txt` | 1, –, – | 2.0 |
+| `galaxy` | `résumé galaxy.md` | 2, 3, – | 2/2 + 1/3 = 1.3333 |
+| `galaxy` | `galaxy_telescope_190.md` | 3, 16, – | 2/3 + 1/16 = 0.7292 |
+| `预算` | `invoice-预算-2024.md` | 1, 1, – | 3.0 |
+| `galaxy` (semantic) | `empty galaxy.txt` | 1, –, 2 | 2 + 0.35 = 2.35 |
+| `the` (semantic) | ranks 1..4 | –, –, k | 0.7, 0.35, 0.2333, 0.175 |
+
+`matched_strategies` sets bit 1/2/4 for each path that returned the
+document. The final order is by score; each path's own ranking decides its
+ranks.
+
+## Semantic path
+
+- Returns at most 30 chunk hits per query; hits are grouped per document
+  (queries without any lexical match return 20–30 documents).
+- Semantic hits are added on top of lexical ones, so turning semantic
+  search on changes scores and order of lexical results too.
+
+## Snippets and highlights
+
+- Up to two snippets per result, each with its UTF-16 offset and length in
+  the content and highlight ranges relative to the snippet text.
+- Title-only matches carry no snippet when the content does not match.
+
+## Open questions (next oracle rounds)
+
+- Content ranking inside the content path: which of `bm25`, `bm25_v2`,
+  `min_interval_rank` orders it, with which parameters; the role of
+  proximity (planted phrases verbatim vs scattered).
+- Why `the` finds nothing: stop-word list, document-frequency cut-off or a
+  minimum term length.
+- Title ranking: the keyword/pinyin scorer of the Listary lineage — check
+  against the listary-reimpl matcher; pinyin queries.
+- Tokenizer `simple` for CJK (unigram, bigram or dictionary), its "script
+  normalisation" (migration 3), and how prefix matching is expressed in
+  FTS5.
+- Semantic: chunk size and overlap, query instruction prefixes (E5-style
+  `query:`/`passage:`), similarity threshold, Q4 quantisation and
+  re-scoring.
+- File-type policies: the full default table of extracted types (PDF,
+  Office, code, images).
+- Filters, sort by update time, facets, folder scope, workspaces.
