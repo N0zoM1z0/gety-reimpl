@@ -143,7 +143,7 @@ fn files_by_extension() {
     assert_eq!(kind_for_extension("hwp"), Some(Kind::Hwp));
     assert!(matches!(
         extract_bytes(Kind::Hwp, b"x", &Options::default()),
-        Err(Error::Unsupported(_))
+        Err(Error::Malformed(_))
     ));
 }
 

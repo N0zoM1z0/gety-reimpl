@@ -65,6 +65,7 @@ mod entities;
 mod epub;
 mod error;
 mod html;
+mod hwp;
 mod hwpx;
 mod kind;
 mod md;
@@ -293,7 +294,13 @@ fn dispatch<R: Read + Seek>(kind: Kind, mut r: R, opts: &Options) -> Result<Extr
     let is_cfb = magic == CFB_MAGIC;
     let is_rtf = magic.starts_with(b"{\\rtf");
     match kind {
-        Kind::Hwp => Err(Error::Unsupported("HWP 5 binary documents".into())),
+        Kind::Hwp => {
+            if !is_cfb {
+                return Err(Error::Malformed("hwp: not a compound file (HWP 3 and older are not supported)".into()));
+            }
+            let (data, _) = read_limited(&mut r, MAX_INPUT)?;
+            hwp::extract(&cfb::Cfb::parse(&data)?, opts)
+        }
         Kind::Xlsb => Err(Error::Unsupported("Excel binary workbooks (xlsb)".into())),
         Kind::Text | Kind::Markdown => {
             let limit = (opts.max_bytes as u64)

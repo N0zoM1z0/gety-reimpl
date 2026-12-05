@@ -207,9 +207,19 @@ impl<'a> Cfb<'a> {
         out
     }
 
-    /// Index of a stream or storage directly under the root (case-insensitive).
-    pub(crate) fn find(&self, name: &str) -> Option<usize> {
-        let root = self.dirs.first()?;
+    /// Index of a stream or storage by path (`Name` directly under the
+    /// root, or `Storage/Name`; case-insensitive).
+    pub(crate) fn find(&self, path: &str) -> Option<usize> {
+        let mut cur = 0usize;
+        for part in path.split('/') {
+            cur = self.find_in(cur, part)?;
+        }
+        (cur != 0).then_some(cur)
+    }
+
+    /// Index of a child of the storage `parent` named `name`.
+    fn find_in(&self, parent: usize, name: &str) -> Option<usize> {
+        let root = self.dirs.get(parent)?;
         let mut stack = vec![root.child];
         let mut visited = vec![false; self.dirs.len()];
         while let Some(i) = stack.pop() {

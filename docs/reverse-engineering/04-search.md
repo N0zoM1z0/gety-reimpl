@@ -70,7 +70,13 @@ pinyin. Title ranks recovered from the recorded fused scores
 (`tools/oracle/compare_title.py`). The reference orders equal title scores
 inconsistently between runs (`galaxy_gravity_155.html` and
 `galaxy_telescope_190.md` swap places), so ties are compared as sets; ours
-put the newer file first.
+put the newer file first. A fresh-profile run repeating each title-only
+query twice (`build/oracle/ref-ties.jsonl`) shows the order is stable
+within one reference process and changes between processes — and that the
+reference ties more than the Listary-lineage score does: every
+`…笔记.ext` title comes out in an arbitrary order whatever its length or
+the keyword's position, where our scorer prefers shorter names and
+earlier keywords. That part of the title order cannot be reproduced.
 
 ## Score fusion
 

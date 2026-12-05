@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 chardetng = "1.0.0"
 encoding_rs = "0.8.35"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 libloading = "0.8.9"
 memchr = "2.7"
 quick-xml = "0.41.0"
