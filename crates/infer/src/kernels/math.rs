@@ -52,6 +52,52 @@ impl Act {
     }
 }
 
+/// One step of a fused element-wise program (an epilogue of a GEMM or
+/// convolution, or a standalone point-wise chain). Each step uses exactly
+/// the f32 arithmetic of the ONNX node it replaces, so fused and unfused
+/// results are bit-identical.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum EOp {
+    Act(Act),
+    /// `x * c`
+    Mul(f32),
+    /// `x + c` (also `x - c` as `x + (-c)`, which is exact)
+    Add(f32),
+    /// `x / c`
+    Div(f32),
+}
+
+impl EOp {
+    #[inline]
+    pub fn apply(self, x: f32) -> f32 {
+        match self {
+            EOp::Act(a) => a.apply(x),
+            EOp::Mul(c) => x * c,
+            EOp::Add(c) => x + c,
+            EOp::Div(c) => x / c,
+        }
+    }
+}
+
+/// Applies a fused element-wise program in place (one pass).
+pub(crate) fn apply_ops(x: &mut [f32], ops: &[EOp]) {
+    match ops {
+        [] => {}
+        [EOp::Act(a)] => act_inplace(x, *a),
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            if isa() >= Isa::Avx2 {
+                // SAFETY: AVX2 and FMA were detected at runtime.
+                unsafe { avx2::apply_ops(x, ops) };
+                return;
+            }
+            for v in x {
+                *v = ops.iter().fold(*v, |acc, op| op.apply(acc));
+            }
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -377,6 +423,38 @@ pub(crate) mod avx2 {
             for i in n8..n {
                 out[i] = (x[i] - mean) * inv * g[i] + b.map_or(0.0, |b| b[i]);
             }
+        }
+    }
+
+    /// Applies a fused program to one vector.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn ops8(mut v: __m256, ops: &[EOp]) -> __m256 {
+        for op in ops {
+            v = match *op {
+                // SAFETY: same target features as this function.
+                EOp::Act(a) => unsafe { act8(v, a) },
+                EOp::Mul(c) => _mm256_mul_ps(v, _mm256_set1_ps(c)),
+                EOp::Add(c) => _mm256_add_ps(v, _mm256_set1_ps(c)),
+                EOp::Div(c) => _mm256_div_ps(v, _mm256_set1_ps(c)),
+            };
+        }
+        v
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn apply_ops(x: &mut [f32], ops: &[EOp]) {
+        let mut chunks = x.chunks_exact_mut(8);
+        for c in &mut chunks {
+            // SAFETY: `c` has exactly 8 elements.
+            unsafe { _mm256_storeu_ps(c.as_mut_ptr(), ops8(_mm256_loadu_ps(c.as_ptr()), ops)) };
+        }
+        let rest = chunks.into_remainder();
+        if !rest.is_empty() {
+            let mut buf = [0f32; 8];
+            buf[..rest.len()].copy_from_slice(rest);
+            // SAFETY: `buf` has 8 elements.
+            unsafe { _mm256_storeu_ps(buf.as_mut_ptr(), ops8(_mm256_loadu_ps(buf.as_ptr()), ops)) };
+            rest.copy_from_slice(&buf[..rest.len()]);
         }
     }
 

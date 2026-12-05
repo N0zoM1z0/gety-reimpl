@@ -9,7 +9,7 @@
 
 use super::Ctx;
 use crate::error::{Error, Result, shape_err};
-use crate::kernels::math::{self, Act};
+use crate::kernels::math::{self, Act, EOp};
 use crate::par::SyncPtr;
 use crate::tensor::{DataType, Pod, Val, broadcast_shapes};
 
@@ -437,17 +437,23 @@ pub(crate) fn unary_map<I: Pod, O: Pod>(
     Ok(out.into_val())
 }
 
-/// Applies an activation to a float tensor.
-pub(crate) fn activation(ctx: &mut Ctx<'_, '_>, x: &Val, act: Act) -> Result<Val> {
+/// Applies a fused element-wise program to a float tensor. A rank below
+/// `min_rank` is raised with leading 1s (the broadcast with a `[1]`
+/// constant the program replaced).
+pub(crate) fn pointwise(ctx: &mut Ctx<'_, '_>, x: &Val, ops: &[EOp], min_rank: usize) -> Result<Val> {
     let xs = x.f32()?;
-    let mut out = ctx.pool.alloc::<f32>(&x.shape);
+    let mut shape = x.shape.clone();
+    while shape.len() < min_rank {
+        shape.insert(0, 1);
+    }
+    let mut out = ctx.pool.alloc::<f32>(&shape);
     let o = out.data();
     o.copy_from_slice(xs);
     let n = o.len();
     let op = SyncPtr::new(o);
     let body = |r: std::ops::Range<usize>| {
         // SAFETY: ranges are disjoint parts of the output.
-        math::act_inplace(unsafe { op.slice(r.start, r.len()) }, act);
+        math::apply_ops(unsafe { op.slice(r.start, r.len()) }, ops);
     };
     if n >= (1 << 15) && ctx.par.threads() > 1 {
         ctx.par.for_ranges(n, 1 << 13, &body);
@@ -463,7 +469,7 @@ pub(crate) fn clip(ctx: &mut Ctx<'_, '_>, x: &Val, lo: Option<f64>, hi: Option<f
         DataType::F32 => {
             let lo = lo.map_or(f32::NEG_INFINITY, |v| v as f32);
             let hi = hi.map_or(f32::INFINITY, |v| v as f32);
-            activation(ctx, x, Act::Clip { lo, hi })
+            pointwise(ctx, x, &[EOp::Act(Act::Clip { lo, hi })], 0)
         }
         DataType::I64 => {
             let lo = lo.map_or(i64::MIN, |v| v as i64);

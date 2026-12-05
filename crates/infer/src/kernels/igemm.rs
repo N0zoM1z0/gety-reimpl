@@ -24,7 +24,7 @@
 //! activation directly on the register tile, so the i32 matrix is never
 //! materialised.
 
-use super::math::{Act, act_inplace};
+use super::math::{EOp, apply_ops};
 use super::{Isa, isa};
 use crate::par::{Par, SyncPtr};
 
@@ -165,8 +165,8 @@ fn pack_a(a: &[u8], m: usize, k: usize, kp: usize, layout: Layout, par: &Par<'_>
 pub(crate) enum IOut<'a> {
     /// Raw `MatMulInteger` result.
     I32(&'a mut [i32]),
-    /// `act((y as f32) * scale + bias)`; `scale` has 1 or N entries.
-    F32 { out: &'a mut [f32], scale: &'a [f32], bias: Option<&'a [f32]>, act: Act },
+    /// `post((y as f32) * scale + bias)`; `scale` has 1 or N entries.
+    F32 { out: &'a mut [f32], scale: &'a [f32], bias: Option<&'a [f32]>, post: &'a [EOp] },
 }
 
 /// Per-call constants for the epilogue.
@@ -189,16 +189,16 @@ pub(crate) fn igemm(par: &Par<'_>, m: usize, a: &[u8], a_zp: i32, b: &PackedBi, 
     let colterm: Vec<i32> =
         (0..n).map(|j| (k as i32) * a_zp * b.zp[j] - a_zp * b.colsum[j]).collect();
     let fix = Fix { colterm, bzp: &b.zp, rowsum: &pa.rowsum };
-    let (outp_i, outp_f, scale, bias, act) = match out {
+    let (outp_i, outp_f, scale, bias, post) = match out {
         IOut::I32(o) => {
             assert!(o.len() >= m * n);
-            (SyncPtr(o.as_mut_ptr()), SyncPtr(std::ptr::null_mut::<f32>()), &[][..], None, Act::None)
+            (SyncPtr(o.as_mut_ptr()), SyncPtr(std::ptr::null_mut::<f32>()), &[][..], None, &[][..])
         }
-        IOut::F32 { out, scale, bias, act } => {
+        IOut::F32 { out, scale, bias, post } => {
             assert!(out.len() >= m * n);
             assert!(scale.len() == 1 || scale.len() == n);
             assert!(bias.is_none_or(|b| b.len() == n));
-            (SyncPtr(std::ptr::null_mut::<i32>()), SyncPtr(out.as_mut_ptr()), scale, bias, act)
+            (SyncPtr(std::ptr::null_mut::<i32>()), SyncPtr(out.as_mut_ptr()), scale, bias, post)
         }
     };
     // Tiles of C: rows in multiples of MR, columns in multiples of NR.
@@ -256,14 +256,14 @@ pub(crate) fn igemm(par: &Par<'_>, m: usize, a: &[u8], a_zp: i32, b: &PackedBi, 
                                     rs,
                                     sc,
                                     bias.map(|b| &b[j..j + NR]),
-                                    act,
+                                    post,
                                     dst,
                                 )
                             };
                             continue;
                         }
                         finish_f32(accr, &fix, rs, j, scale, bias, dst);
-                        act_inplace(dst, act);
+                        apply_ops(dst, post);
                     }
                 }
                 i += MR;
@@ -395,14 +395,14 @@ mod x86 {
     }
 
     /// Vectorised f32 epilogue for one 16-column row of a tile:
-    /// `act(((acc + colterm - bzp * rowsum) as f32) * scale + bias)`.
+    /// `post(((acc + colterm - bzp * rowsum) as f32) * scale + bias)`.
     ///
     /// # Safety
     /// Requires AVX2+FMA. `acc`, `ct`, `bz`, `dst` (and `bias`) have 16
     /// elements; `scale` has 1 or 16.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn finish_f32(acc: &[i32], ct: &[i32], bz: &[i32], rs: i32, scale: &[f32], bias: Option<&[f32]>, act: super::Act, dst: &mut [f32]) {
+    pub unsafe fn finish_f32(acc: &[i32], ct: &[i32], bz: &[i32], rs: i32, scale: &[f32], bias: Option<&[f32]>, post: &[super::EOp], dst: &mut [f32]) {
         let rsv = _mm256_set1_epi32(rs);
         for h in [0usize, 8] {
             // SAFETY: all slices have at least 16 elements (caller contract).
@@ -416,7 +416,7 @@ mod x86 {
                 if let Some(b) = bias {
                     v = _mm256_add_ps(v, _mm256_loadu_ps(b.as_ptr().add(h)));
                 }
-                v = crate::kernels::math::avx2::act8(v, act);
+                v = crate::kernels::math::avx2::ops8(v, post);
                 _mm256_storeu_ps(dst.as_mut_ptr().add(h), v);
             }
         }
@@ -571,7 +571,7 @@ mod tests {
             let scale = [0.5f32];
             let bias: Vec<f32> = (0..n).map(|j| j as f32).collect();
             let mut f = vec![0f32; m * n];
-            igemm(par, m, &a, azp, &pb, IOut::F32 { out: &mut f, scale: &scale, bias: Some(&bias), act: Act::None });
+            igemm(par, m, &a, azp, &pb, IOut::F32 { out: &mut f, scale: &scale, bias: Some(&bias), post: &[] });
             for i in 0..m * n {
                 assert_eq!(f[i], want[i] as f32 * 0.5 + bias[i % n]);
             }

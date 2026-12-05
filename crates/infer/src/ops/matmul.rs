@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::Ctx;
 use super::elementwise::Bcast;
 use crate::error::{Result, shape_err};
-use crate::kernels::math::Act;
+use crate::kernels::math::EOp;
 use crate::kernels::sgemm::{AOp, BOp, Bias, Epilogue, MatRef, PackedB, sgemm};
 use crate::par::{Par, SyncPtr};
 use crate::tensor::Val;
@@ -19,14 +19,15 @@ pub(crate) struct MatMulOp {
     pub packed_b: Option<Arc<PackedB>>,
     /// Fused per-column bias (`MatMul → Add`).
     pub bias: Option<Vec<f32>>,
-    pub act: Option<Act>,
+    /// Fused element-wise epilogue.
+    pub post: Vec<EOp>,
 }
 
 impl MatMulOp {
     fn epilogue(&self) -> Epilogue<'_> {
         Epilogue {
             bias: self.bias.as_deref().map_or(Bias::None, Bias::Col),
-            act: self.act.unwrap_or(Act::None),
+            post: &self.post,
         }
     }
 
@@ -117,7 +118,8 @@ pub(crate) struct GemmOp {
     pub trans_a: bool,
     pub trans_b: bool,
     pub packed_b: Option<Arc<PackedB>>,
-    pub act: Option<Act>,
+    /// Fused element-wise epilogue.
+    pub post: Vec<EOp>,
 }
 
 impl GemmOp {
@@ -159,7 +161,7 @@ impl GemmOp {
         };
         let epi = Epilogue {
             bias: row_bias.map_or(Bias::None, Bias::Col),
-            act: if c.is_none() || row_bias.is_some() { self.act.unwrap_or(Act::None) } else { Act::None },
+            post: if c.is_none() || row_bias.is_some() { &self.post } else { &[] },
         };
         sgemm(ctx.par, m, n, k, AOp::Mat(am), bop, o, n, false, &epi);
         if row_bias.is_none() {
@@ -170,9 +172,7 @@ impl GemmOp {
                 let cb = super::shape::broadcast_to(ctx, c, &[m, n])?;
                 let cs = cb.f32()?;
                 o.iter_mut().zip(cs).for_each(|(v, &cv)| *v += self.beta * cv);
-                if let Some(act) = self.act {
-                    crate::kernels::math::act_inplace(o, act);
-                }
+                crate::kernels::math::apply_ops(o, &self.post);
             }
         }
         Ok(out.into_val())
@@ -216,9 +216,9 @@ mod tests {
             let a = Val::from_slice::<f32>(&[2, 2], &[1., 2., 3., 4.]);
             let b = Val::from_slice::<f32>(&[2, 2], &[1., 0., 0., 1.]);
             let c = Val::from_slice::<f32>(&[2], &[10., 20.]);
-            let g = GemmOp { alpha: 1.0, beta: 1.0, trans_a: true, trans_b: false, packed_b: None, act: None };
+            let g = GemmOp { alpha: 1.0, beta: 1.0, trans_a: true, trans_b: false, packed_b: None, post: Vec::new() };
             assert_eq!(g.run(ctx, &a, &b, Some(&c)).unwrap().as_slice::<f32>(), &[11., 23., 12., 24.]);
-            let g = GemmOp { alpha: 2.0, beta: 0.5, trans_a: false, trans_b: true, packed_b: None, act: None };
+            let g = GemmOp { alpha: 2.0, beta: 0.5, trans_a: false, trans_b: true, packed_b: None, post: Vec::new() };
             assert_eq!(g.run(ctx, &a, &b, Some(&c)).unwrap().as_slice::<f32>(), &[7., 14., 11., 18.]);
         });
     }

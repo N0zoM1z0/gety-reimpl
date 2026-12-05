@@ -459,6 +459,11 @@ impl<T: Pod> Out<T> {
         cast_slice_mut(self.vec.as_bytes_mut())
     }
 
+    /// Read-only view of the data.
+    pub fn view(&self) -> &[T] {
+        cast_slice(self.vec.as_bytes())
+    }
+
     /// Marks a `u8` output as boolean.
     pub fn with_dtype(mut self, dt: DataType) -> Self {
         assert_eq!(dt.size(), std::mem::size_of::<T>());
@@ -513,6 +518,11 @@ impl Pool {
         if let Ok(Buf::Heap(vec)) = Arc::try_unwrap(v.buf) {
             self.give(vec);
         }
+    }
+
+    /// Returns a scratch buffer obtained from [`Pool::alloc`].
+    pub fn give_out<T: Pod>(&mut self, o: Out<T>) {
+        self.give(o.vec);
     }
 
     pub fn give(&mut self, vec: AlignedVec) {

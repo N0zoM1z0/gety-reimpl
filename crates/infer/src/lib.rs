@@ -27,16 +27,21 @@
 //! every node with constant inputs is evaluated (constant folding), and a
 //! handful of rewrites replace multi-node patterns by fused kernels: the
 //! dynamic-quantised linear layer (`MatMulInteger → Cast → Mul → Add`),
-//! exact GELU, decomposed LayerNorm, HardSwish/Swish chains, Conv +
-//! BatchNorm, MatMul + bias and activation epilogues. Constant weights are
-//! packed for the GEMM kernels. Finally dead nodes are dropped and every
-//! step records which values die after it.
+//! exact GELU, decomposed LayerNorm, `[Div →] Add(mask) → Softmax`,
+//! HardSwish/Swish chains, chains of scalar `Mul/Add/Sub/Div`, Conv +
+//! BatchNorm and MatMul + bias. Element-wise chains become small programs
+//! that run in the epilogue of the GEMM or convolution producing their
+//! input. Every fused step uses the f32 operation order of the nodes it
+//! replaces, so fusion does not change results. Constant weights are packed
+//! for the GEMM kernels. Finally dead nodes are dropped and every step
+//! records which values die after it.
 //!
 //! **Execution** (`model`). A run walks the step list; buffers of dead
 //! values go back to a pool and are reused by later steps (and later runs,
-//! up to [`Options::keep_buffers`]), so peak memory follows the live set and
-//! steady-state runs do not hit the system allocator for large tensors.
-//! Reshape-like operators share buffers instead of copying.
+//! up to [`Options::keep_buffers`]; [`Model::release_buffers`] drops them),
+//! so peak memory follows the live set and steady-state runs do not hit the
+//! system allocator for large tensors. Reshape-like operators share buffers
+//! instead of copying.
 //!
 //! **Kernels** (`kernels`). f32 GEMM is BLIS-style (packed micro-panels,
 //! 6x16 AVX2+FMA microkernel, K blocking, fused bias/activation epilogue).
@@ -44,18 +49,23 @@
 //! weights with exact i32 accumulation, using AVX-VNNI `vpdpbusd` when
 //! available and otherwise AVX2 with i16 widening + `vpmaddwd` (never the
 //! saturating `vpmaddubsw`); zero points are folded in afterwards from row
-//! and column sums. Convolutions use im2col + GEMM (direct reads for 1x1)
-//! or a direct depthwise kernel. Every SIMD path is chosen at runtime and
-//! has a portable fallback, so the crate builds and runs on any target
-//! (aarch64 uses the scalar kernels).
+//! and column sums. Convolutions run as GEMMs without im2col: the padded
+//! input is split into stride phases so each row of the virtual im2col
+//! matrix is a contiguous window that a microkernel variant reads through
+//! an offset table; depthwise convolutions use a direct kernel. Every SIMD
+//! path is chosen at runtime and has a portable fallback, so the crate
+//! builds and runs on any target (aarch64 uses the portable kernels).
 //!
 //! **Numerics.** Integer paths are exact. `DynamicQuantizeLinear` follows
-//! the ONNX definition (round half to even, division by the scale).
-//! Element-wise math uses polynomial `exp`/`erf` approximations with errors
-//! around 1e-7; reductions and LayerNorm accumulate in f64. Results match
-//! ONNX Runtime to roughly 1e-5 relative for f32 graphs; quantised encoders
-//! can differ by one quantisation step in rare elements, which keeps cosine
-//! similarity of embeddings above 0.9999.
+//! the ONNX definition (one scale per tensor, round half to even, division
+//! by the scale). Element-wise math uses polynomial/rational `exp`/`erf`
+//! approximations with errors below 4e-7. f32 graphs match ONNX Runtime to
+//! about 1e-6 (encoders) and 1e-4 (OCR maps). Dynamically quantised
+//! encoders amplify 1-ulp float differences through per-tensor activation
+//! quantisation (ONNX Runtime differs from itself across optimisation
+//! levels by sentence cosines of ~0.998), so they are verified step by step:
+//! fed ONNX Runtime's intermediate values, every quantised/integer output is
+//! bit-identical and float outputs differ by < 4e-7 relative.
 //!
 //! **Threading.** Each [`Model::run`] spawns `threads - 1` scoped workers
 //! (`std::thread::scope`) that live for the run and pick up parallel

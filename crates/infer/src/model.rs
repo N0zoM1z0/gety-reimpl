@@ -390,6 +390,13 @@ impl Model {
         self.opts.threads = threads.max(1);
     }
 
+    /// Frees the intermediate buffers retained between runs (see
+    /// [`Options::keep_buffers`]), e.g. when the host goes idle. Weights stay
+    /// loaded; the next run allocates afresh.
+    pub fn release_buffers(&self) {
+        self.pools.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// Operator types used by the original graph (sorted).
     pub fn op_types(&self) -> &[String] {
         &self.op_types
@@ -495,6 +502,7 @@ impl Model {
             }
         }
         let mut prof: HashMap<&'static str, (Duration, usize)> = HashMap::new();
+        let mut slow: Vec<(Duration, &str, Vec<usize>)> = Vec::new();
         let mut ctx = Ctx { pool, par };
         for step in &plan.steps {
             let t0 = self.profile.then(Instant::now);
@@ -514,6 +522,7 @@ impl Model {
             if outs.len() < step.outputs.iter().filter(|o| o.is_some()).count() {
                 return Err(Error::Graph(format!("{}: produced {} outputs", step.label, outs.len())));
             }
+            let out_shape = if self.profile { outs.first().map(|v| v.shape.clone()).unwrap_or_default() } else { Vec::new() };
             for (slot, v) in step.outputs.iter().zip(outs) {
                 if let Some(id) = slot {
                     slots[*id] = Some(v);
@@ -525,9 +534,11 @@ impl Model {
                 }
             }
             if let Some(t0) = t0 {
+                let d = t0.elapsed();
                 let e = prof.entry(step.op.name()).or_default();
-                e.0 += t0.elapsed();
+                e.0 += d;
                 e.1 += 1;
+                slow.push((d, &step.label, out_shape));
             }
         }
         if self.profile {
@@ -537,6 +548,11 @@ impl Model {
             eprintln!("gy-infer profile: {:.3} ms total", total.as_secs_f64() * 1e3);
             for (name, (d, n)) in v {
                 eprintln!("  {name:<24} {:>9.3} ms  {n:>5} calls", d.as_secs_f64() * 1e3);
+            }
+            slow.sort_by(|a, b| b.0.cmp(&a.0));
+            eprintln!("  slowest steps:");
+            for (d, label, shape) in slow.iter().take(12) {
+                eprintln!("    {:>8.3} ms  {label} -> {shape:?}", d.as_secs_f64() * 1e3);
             }
         }
         plan.outputs

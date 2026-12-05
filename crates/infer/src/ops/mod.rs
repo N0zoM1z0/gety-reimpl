@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result, shape_err};
 use crate::kernels::igemm::PackedBi;
-use crate::kernels::math::Act;
+use crate::kernels::math::{Act, EOp};
 use crate::par::Par;
 use crate::tensor::{DataType, Pool, Val};
 use conv::{AutoPad, ConvOp, ConvTransposeOp, Window};
@@ -114,7 +114,8 @@ pub(crate) enum Op {
     Identity,
     Binary(BinOp),
     Unary(UnOp),
-    Act(Act),
+    /// Fused element-wise program; outputs have at least `min_rank` dims.
+    Pointwise { ops: Vec<EOp>, min_rank: usize },
     Clip { lo: Option<f32>, hi: Option<f32> },
     Cast(DataType),
     Where,
@@ -157,6 +158,11 @@ pub(crate) enum Op {
 }
 
 impl Op {
+    /// A single activation.
+    pub fn act(a: Act) -> Op {
+        Op::Pointwise { ops: vec![EOp::Act(a)], min_rank: 0 }
+    }
+
     /// Builds an operator from an ONNX node (default domain).
     pub fn build(op_type: &str, a: &Attrs, opset: i64) -> Result<Op> {
         if let Some(b) = BinOp::from_name(op_type) {
@@ -188,10 +194,10 @@ impl Op {
         Ok(match op_type {
             "Identity" | "Dropout" => Op::Identity,
             "Mod" => Op::Binary(BinOp::Mod { fmod: a.int("fmod", 0)? != 0 }),
-            "Relu" => Op::Act(Act::Relu),
-            "Sigmoid" => Op::Act(Act::Sigmoid),
-            "HardSigmoid" => Op::Act(Act::HardSigmoid { alpha: a.float("alpha", 0.2)?, beta: a.float("beta", 0.5)? }),
-            "HardSwish" => Op::Act(Act::HardSigmoidMul { alpha: 1.0 / 6.0, beta: 0.5 }),
+            "Relu" => Op::act(Act::Relu),
+            "Sigmoid" => Op::act(Act::Sigmoid),
+            "HardSigmoid" => Op::act(Act::HardSigmoid { alpha: a.float("alpha", 0.2)?, beta: a.float("beta", 0.5)? }),
+            "HardSwish" => Op::act(Act::HardSigmoidMul { alpha: 1.0 / 6.0, beta: 0.5 }),
             "Clip" => Op::Clip {
                 lo: if a.has("min") { Some(a.float("min", 0.0)?) } else { None },
                 hi: if a.has("max") { Some(a.float("max", 0.0)?) } else { None },
@@ -255,7 +261,7 @@ impl Op {
                 trans_a: a.int("transA", 0)? != 0,
                 trans_b: a.int("transB", 0)? != 0,
                 packed_b: None,
-                act: None,
+                post: Vec::new(),
             }),
             "Conv" => Op::Conv(ConvOp {
                 win: window(a)?,
@@ -263,7 +269,7 @@ impl Op {
                 w_shape: None,
                 weights: None,
                 bias: None,
-                act: Act::None,
+                post: Vec::new(),
             }),
             "ConvTranspose" => {
                 let op = a.ints("output_padding")?.unwrap_or_default();
@@ -281,7 +287,7 @@ impl Op {
                     w_shape: None,
                     weights: None,
                     bias: None,
-                    act: Act::None,
+                    post: Vec::new(),
                 })
             }
             "MaxPool" | "AveragePool" => {
@@ -333,7 +339,7 @@ impl Op {
             Op::Identity => "Identity",
             Op::Binary(_) => "Binary",
             Op::Unary(_) => "Unary",
-            Op::Act(_) => "Activation",
+            Op::Pointwise { .. } => "Pointwise",
             Op::Clip { .. } => "Clip",
             Op::Cast(_) => "Cast",
             Op::Where => "Where",
@@ -390,7 +396,7 @@ impl Op {
                 one(acc)
             }
             Op::Unary(u) => one(u.run(ctx, x(0)?)?),
-            Op::Act(a) => one(elementwise::activation(ctx, x(0)?, *a)?),
+            Op::Pointwise { ops, min_rank } => one(elementwise::pointwise(ctx, x(0)?, ops, *min_rank)?),
             Op::Clip { lo, hi } => {
                 let scalar = |i: usize| -> Result<Option<f64>> {
                     match opt(i) {

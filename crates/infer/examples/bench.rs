@@ -3,14 +3,15 @@
 //! ```text
 //! cargo run --release -p gy-infer --example bench -- MODEL \
 //!     [--threads 1,4] [--shapes 1x256,8x128] [--image 1x3x640x640] \
-//!     [--iters 20] [--warmup 3]
+//!     [--iters 20] [--warmup 3] [--keep-mb N]
 //! ```
 //!
 //! Text encoders get random token ids (`input_ids`, `attention_mask` = 1,
 //! `token_type_ids` = 0) for every `BATCHxSEQ` shape; models with one float
 //! input get a deterministic pattern of the `--image` shape. Prints the
 //! median and minimum wall time per run. `tools/infer/ort_bench.py` measures
-//! ONNX Runtime the same way.
+//! ONNX Runtime the same way. `--keep-mb` sets [`Options::keep_buffers`]
+//! (buffers retained between runs; ORT's arena retains its peak).
 
 use std::time::Instant;
 
@@ -32,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut image: Option<Vec<usize>> = None;
     let mut iters = 20usize;
     let mut warmup = 3usize;
+    let mut keep_mb: Option<usize> = None;
     let mut i = 1;
     while i < args.len() {
         let v = args.get(i + 1).ok_or("missing option value")?;
@@ -41,13 +43,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--image" => image = Some(dims(v)),
             "--iters" => iters = v.parse()?,
             "--warmup" => warmup = v.parse()?,
+            "--keep-mb" => keep_mb = Some(v.parse()?),
             o => return Err(format!("unknown option {o}").into()),
         }
         i += 2;
     }
     for &t in &threads {
         let t0 = Instant::now();
-        let model = Model::load_with(model_path, Options::with_threads(t))?;
+        let mut opts = Options::with_threads(t);
+        if let Some(mb) = keep_mb {
+            opts.keep_buffers = mb << 20;
+        }
+        let model = Model::load_with(model_path, opts)?;
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
         let names: Vec<String> = model.inputs().iter().map(|v| v.name.clone()).collect();
         let feeds: Vec<(String, Vec<(String, Tensor)>)> = if names.iter().any(|n| n == "input_ids") {

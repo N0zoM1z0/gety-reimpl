@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::kernels::math::Act;
+use crate::kernels::math::{Act, EOp};
 use crate::kernels::sgemm::{MatRef, PackedB};
 use crate::ops::elementwise::{BinOp, UnOp};
 use crate::ops::quant::{QLinear, pack_b};
@@ -256,9 +256,11 @@ impl Graph {
         self.fuse_layer_norm();
         self.fuse_masked_softmax();
         self.fuse_activation_chains();
+        self.scalar_ops_to_pointwise();
+        self.merge_pointwise();
         self.fold_batch_norm()?;
         self.fuse_matmul_bias();
-        self.fuse_act_into_producer();
+        self.fuse_pointwise_into_producer();
         Ok(())
     }
 
@@ -352,7 +354,7 @@ impl Graph {
                 }
             }
             let packed = pack_b(wv, wzp.map(|z| &self.consts[&z]), par)?;
-            let op = Op::QLinear(QLinear { w: Arc::new(packed), bias, act: Act::None });
+            let op = Op::QLinear(QLinear { w: Arc::new(packed), bias, post: Vec::new() });
             self.replace(last, op, vec![Some(xq), xzp, Some(scale)], &chain);
             self.index();
         }
@@ -390,7 +392,7 @@ impl Graph {
             if !self.is_binary(h, BinOp::Mul) || self.const_scalar(self.other_input(h, mo)) != Some(0.5) {
                 continue;
             }
-            self.replace(h, Op::Act(Act::Gelu), vec![Some(x)], &[i, e, a, m, h]);
+            self.replace(h, Op::act(Act::Gelu), vec![Some(x)], &[i, e, a, m, h]);
             self.index();
         }
     }
@@ -521,8 +523,8 @@ impl Graph {
         for i in 0..self.nodes.len() {
             let Some(n) = &self.nodes[i] else { continue };
             match &n.op {
-                Op::Act(act @ (Act::Sigmoid | Act::HardSigmoid { .. })) => {
-                    let act = *act;
+                Op::Pointwise { ops, min_rank: 0 } if matches!(ops[..], [EOp::Act(Act::Sigmoid | Act::HardSigmoid { .. })]) => {
+                    let EOp::Act(act) = ops[0] else { unreachable!() };
                     let Some(x) = n.inputs[0] else { continue };
                     let so = self.out0(i).expect("act output");
                     let Some(m) = self.sole_consumer(so) else { continue };
@@ -534,7 +536,7 @@ impl Graph {
                         Act::HardSigmoid { alpha, beta } => Act::HardSigmoidMul { alpha, beta },
                         _ => unreachable!(),
                     };
-                    self.replace(m, Op::Act(fused), vec![Some(x)], &[i, m]);
+                    self.replace(m, Op::act(fused), vec![Some(x)], &[i, m]);
                     self.index();
                 }
                 Op::Binary(BinOp::Add) if n.inputs.len() == 2 => {
@@ -570,7 +572,7 @@ impl Graph {
                     if !self.is_binary(d, BinOp::Div) || self.node(d).inputs[0] != Some(mo) || self.const_scalar(self.node(d).inputs[1]) != Some(6.0) {
                         continue;
                     }
-                    self.replace(d, Op::Act(Act::HardSwish), vec![Some(x)], &[i, c, m, d]);
+                    self.replace(d, Op::act(Act::HardSwish), vec![Some(x)], &[i, c, m, d]);
                     self.index();
                 }
                 _ => {}
@@ -601,7 +603,7 @@ impl Graph {
                         Some(bv) => self.consts.get(&bv).and_then(|c| c.f32().ok()).map(<[f32]>::to_vec),
                         None => Some(vec![0.0; a.len()]),
                     };
-                    if let (Some(wv), Some(old_b), true) = (wv, old_b, conv.weights.is_none() && conv.act == Act::None) {
+                    if let (Some(wv), Some(old_b), true) = (wv, old_b, conv.weights.is_none() && conv.post.is_empty()) {
                         let per = wv.numel() / a.len();
                         let mut nw = wv.as_slice::<f32>().to_vec();
                         for (co, chunk) in nw.chunks_mut(per).enumerate() {
@@ -648,7 +650,7 @@ impl Graph {
         for i in 0..self.nodes.len() {
             let Some(n) = &self.nodes[i] else { continue };
             let Op::MatMul(mm) = &n.op else { continue };
-            if mm.bias.is_some() || mm.act.is_some() {
+            if mm.bias.is_some() || !mm.post.is_empty() {
                 continue;
             }
             let Some(w) = n.inputs[1].and_then(|w| self.consts.get(&w)) else { continue };
@@ -677,46 +679,81 @@ impl Graph {
         }
     }
 
-    /// Moves a lone activation into the epilogue of the GEMM/conv that
-    /// produces its input.
-    fn fuse_act_into_producer(&mut self) {
+    /// `Mul/Add/Sub/Div(x, c)` with a scalar f32 constant `c` (rank <= 1)
+    /// become point-wise steps that later merge into chains and epilogues.
+    fn scalar_ops_to_pointwise(&mut self) {
+        for slot in &mut self.nodes {
+            let Some(n) = slot else { continue };
+            let Op::Binary(b) = n.op else { continue };
+            let [Some(p), Some(q)] = n.inputs[..] else { continue };
+            let scalar = |v: usize| {
+                self.consts.get(&v).filter(|c| c.dt == DataType::F32 && c.numel() == 1 && c.rank() <= 1).map(|c| (c.as_slice::<f32>()[0], c.rank()))
+            };
+            let (op, rank, x) = match (b, scalar(p), scalar(q)) {
+                (_, Some(_), Some(_)) => continue,
+                (BinOp::Mul, Some((c, r)), None) => (EOp::Mul(c), r, q),
+                (BinOp::Mul, None, Some((c, r))) => (EOp::Mul(c), r, p),
+                (BinOp::Add, Some((c, r)), None) => (EOp::Add(c), r, q),
+                (BinOp::Add, None, Some((c, r))) => (EOp::Add(c), r, p),
+                (BinOp::Sub, None, Some((c, r))) => (EOp::Add(-c), r, p),
+                (BinOp::Div, None, Some((c, r))) => (EOp::Div(c), r, p),
+                _ => continue,
+            };
+            n.op = Op::Pointwise { ops: vec![op], min_rank: rank };
+            n.inputs = vec![Some(x)];
+        }
+    }
+
+    /// Chains of point-wise steps become one step (one pass over memory).
+    fn merge_pointwise(&mut self) {
         self.index();
         for i in 0..self.nodes.len() {
             let Some(n) = &self.nodes[i] else { continue };
-            let Op::Act(act) = n.op else { continue };
+            let Op::Pointwise { .. } = n.op else { continue };
+            let Some(x) = n.inputs[0] else { continue };
+            let Some(&p) = self.producers.get(&x) else { continue };
+            if self.sole_consumer(x) != Some(i) {
+                continue;
+            }
+            let Op::Pointwise { ops: first, min_rank: r1 } = &self.node(p).op else { continue };
+            let Op::Pointwise { ops: second, min_rank: r2 } = &n.op else { continue };
+            let ops: Vec<EOp> = first.iter().chain(second).copied().collect();
+            let min_rank = (*r1).max(*r2);
+            let input = self.node(p).inputs[0];
+            self.replace(i, Op::Pointwise { ops, min_rank }, vec![input], &[p, i]);
+            self.index();
+        }
+    }
+
+    /// Moves a point-wise step into the epilogue of the GEMM/conv that
+    /// produces its input (outputs of those have rank >= 1).
+    fn fuse_pointwise_into_producer(&mut self) {
+        self.index();
+        for i in 0..self.nodes.len() {
+            let Some(n) = &self.nodes[i] else { continue };
+            let Op::Pointwise { ops, min_rank } = &n.op else { continue };
+            if *min_rank > 1 {
+                continue;
+            }
+            let ops = ops.clone();
             let Some(x) = n.inputs[0] else { continue };
             if self.sole_consumer(x) != Some(i) {
                 continue;
             }
-            let Some(p) = (0..i).rev().find(|&p| self.nodes[p].as_ref().is_some_and(|pn| pn.outputs.first() == Some(&Some(x)))) else {
-                continue;
-            };
+            let Some(&p) = self.producers.get(&x) else { continue };
             let out = n.outputs[0];
             let pn = self.nodes[p].as_mut().expect("live node");
-            let ok = match &mut pn.op {
-                Op::QLinear(q) if q.act == Act::None => {
-                    q.act = act;
-                    true
-                }
-                Op::MatMul(m) if m.act.is_none() => {
-                    m.act = Some(act);
-                    true
-                }
-                Op::Conv(c) if c.act == Act::None => {
-                    c.act = act;
-                    true
-                }
-                Op::ConvTranspose(c) if c.act == Act::None => {
-                    c.act = act;
-                    true
-                }
-                _ => false,
+            let post = match &mut pn.op {
+                Op::QLinear(q) => &mut q.post,
+                Op::MatMul(m) => &mut m.post,
+                Op::Conv(c) => &mut c.post,
+                Op::ConvTranspose(c) => &mut c.post,
+                _ => continue,
             };
-            if ok {
-                pn.outputs[0] = out;
-                self.nodes[i] = None;
-                self.index();
-            }
+            post.extend(ops);
+            pn.outputs[0] = out;
+            self.nodes[i] = None;
+            self.index();
         }
     }
 

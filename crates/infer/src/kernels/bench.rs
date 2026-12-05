@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use super::igemm::{IOut, PackedBi, igemm};
-use super::math::{Act, softmax_row};
+use super::math::{Act, EOp, softmax_row};
 use super::sgemm::{AOp, BOp, Epilogue, MatRef, sgemm};
 use crate::ops::quant::{dynamic_qparams, quantize_u8};
 use crate::par::Par;
@@ -28,9 +28,9 @@ fn kernel_throughput() {
     let pb = PackedBi::new(&b, k, n, true, &[128], &Par::serial());
     let mut out = vec![0f32; m * n];
     let scale = [0.01f32];
-    let s = best(|| igemm(&Par::serial(), m, &a, 3, &pb, IOut::F32 { out: &mut out, scale: &scale, bias: None, act: Act::None }));
+    let s = best(|| igemm(&Par::serial(), m, &a, 3, &pb, IOut::F32 { out: &mut out, scale: &scale, bias: None, post: &[] }));
     eprintln!("igemm {m}x{k}x{n}: {:.2} ms, {:.0} GOP/s", s * 1e3, 2.0 * (m * k * n) as f64 / s / 1e9);
-    let s = best(|| igemm(&Par::serial(), m, &a, 3, &pb, IOut::F32 { out: &mut out, scale: &scale, bias: None, act: Act::Gelu }));
+    let s = best(|| igemm(&Par::serial(), m, &a, 3, &pb, IOut::F32 { out: &mut out, scale: &scale, bias: None, post: &[EOp::Act(Act::Gelu)] }));
     eprintln!("igemm+gelu {m}x{k}x{n}: {:.2} ms", s * 1e3);
 
     let af: Vec<f32> = (0..m * 32).map(|i| (i as f32 * 0.1).sin()).collect();

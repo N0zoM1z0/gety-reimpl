@@ -13,7 +13,7 @@
 //! Kernels: AVX2+FMA 6x16 (12 accumulators), and a portable 6x16 kernel the
 //! compiler vectorises for other targets.
 
-use super::math::{Act, act_inplace};
+use super::math::{EOp, apply_ops};
 #[cfg(target_arch = "x86_64")]
 use super::{Isa, isa};
 use crate::par::{Par, SyncPtr};
@@ -170,14 +170,15 @@ pub(crate) enum Bias<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct Epilogue<'a> {
     pub bias: Bias<'a>,
-    pub act: Act,
+    /// Element-wise program applied after the bias.
+    pub post: &'a [EOp],
 }
 
 impl Epilogue<'_> {
-    pub const NONE: Epilogue<'static> = Epilogue { bias: Bias::None, act: Act::None };
+    pub const NONE: Epilogue<'static> = Epilogue { bias: Bias::None, post: &[] };
 
     fn is_none(&self) -> bool {
-        matches!(self.bias, Bias::None) && self.act == Act::None
+        matches!(self.bias, Bias::None) && self.post.is_empty()
     }
 
     /// Applies the epilogue to rows `r0..r1`, columns `c0..c1` of C.
@@ -202,7 +203,7 @@ impl Epilogue<'_> {
                     row.iter_mut().zip(&b[c0..c1]).for_each(|(x, v)| *x += v);
                 }
             }
-            act_inplace(row, self.act);
+            apply_ops(row, self.post);
         }
     }
 }
@@ -323,6 +324,114 @@ pub(crate) fn sgemm(
         gemm_serial(m, n, k, a, b, c, ldc, accumulate, epi);
     } else {
         gemm_parallel(par, m, n, k, a, b, c, ldc, accumulate, epi);
+    }
+}
+
+/// Serial `C[m x n] = A · B` where row `p` of B starts at
+/// `base + offs[p]` and its columns are contiguous: B is read in place,
+/// without packing. Convolutions use it with B rows that are shifted
+/// windows of the (padded) input planes.
+///
+/// # Safety
+/// For every `p < k` and `q < n`, `base + offs[p] + q` must be readable;
+/// `c` must cover an `m x n` block with row stride `ldc` that no other
+/// thread accesses concurrently.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn gemm_offset_rows(m: usize, n: usize, k: usize, pa: &PackedA, base: *const f32, offs: &[usize], c: *mut f32, ldc: usize, epi: &Epilogue<'_>) {
+    assert!(pa.m == m && pa.k == k && offs.len() >= k);
+    let kern = offset_kernel();
+    let full = n / NR * NR;
+    let mut edge = [0f32; KC * NR];
+    let mut pc = 0;
+    while pc < k.max(1) {
+        let kc = KC.min(k - pc);
+        let o = &offs[pc..pc + kc];
+        let mut j = 0;
+        while j < full {
+            for ip in 0..m.div_ceil(MR) {
+                let mr = MR.min(m - ip * MR);
+                // SAFETY: columns j..j+NR < n are readable for every row
+                // (caller contract); the C block is the caller's.
+                unsafe {
+                    let cp = c.add(ip * MR * ldc + j);
+                    if mr == MR {
+                        kern(kc, pa.panel(ip, pc), base.add(j), o.as_ptr(), cp, ldc, pc > 0);
+                    } else {
+                        let mut t = [0f32; MR * NR];
+                        kern(kc, pa.panel(ip, pc), base.add(j), o.as_ptr(), t.as_mut_ptr(), NR, false);
+                        for r in 0..mr {
+                            let dst = std::slice::from_raw_parts_mut(cp.add(r * ldc), NR);
+                            let src = &t[r * NR..(r + 1) * NR];
+                            if pc > 0 {
+                                dst.iter_mut().zip(src).for_each(|(d, v)| *d += v);
+                            } else {
+                                dst.copy_from_slice(src);
+                            }
+                        }
+                    }
+                }
+            }
+            j += NR;
+        }
+        if full < n {
+            // Last partial panel: gather it so nothing past column n is read.
+            let nr = n - full;
+            for (p, &off) in o.iter().enumerate() {
+                let dst = &mut edge[p * NR..(p + 1) * NR];
+                // SAFETY: columns full..n are readable (caller contract).
+                let src = unsafe { std::slice::from_raw_parts(base.add(off + full), nr) };
+                dst[..nr].copy_from_slice(src);
+                dst[nr..].fill(0.0);
+            }
+            let kern = kernel();
+            for ip in 0..m.div_ceil(MR) {
+                // SAFETY: `edge` holds kc packed rows; C block as above.
+                unsafe { tile(kern, kc, pa.panel(ip, pc), edge.as_ptr(), c.add(ip * MR * ldc + full), ldc, MR.min(m - ip * MR), nr, pc > 0) };
+            }
+        }
+        if k == 0 {
+            break;
+        }
+        pc += kc;
+    }
+    // SAFETY: as above.
+    unsafe { epi.apply(c, ldc, 0, m, 0, n) };
+}
+
+type OffsetKernel = unsafe fn(usize, *const f32, *const f32, *const usize, *mut f32, usize, bool);
+
+fn offset_kernel() -> OffsetKernel {
+    #[cfg(target_arch = "x86_64")]
+    if isa() >= Isa::Avx2 {
+        return avx2::kernel_6x16_offsets;
+    }
+    kernel_scalar_offsets
+}
+
+/// Portable 6x16 microkernel reading B rows at `b + offs[p]`.
+///
+/// # Safety
+/// `a` holds `kc * MR` floats; `b + offs[p] .. + NR` is readable for
+/// `p < kc`; `c` covers a 6x16 block with row stride `ldc`.
+unsafe fn kernel_scalar_offsets(kc: usize, a: *const f32, b: *const f32, offs: *const usize, c: *mut f32, ldc: usize, acc: bool) {
+    let mut t = [[0f32; NR]; MR];
+    for p in 0..kc {
+        // SAFETY: caller contract.
+        let (bp, ap) = unsafe { (std::slice::from_raw_parts(b.add(*offs.add(p)), NR), std::slice::from_raw_parts(a.add(p * MR), MR)) };
+        for (row, &av) in t.iter_mut().zip(ap) {
+            for (cv, &bv) in row.iter_mut().zip(bp) {
+                *cv = av.mul_add(bv, *cv);
+            }
+        }
+    }
+    for (i, row) in t.iter().enumerate() {
+        // SAFETY: the 6x16 block is inside C (caller contract).
+        let dst = unsafe { std::slice::from_raw_parts_mut(c.add(i * ldc), NR) };
+        if acc {
+            dst.iter_mut().zip(row).for_each(|(d, v)| *d += v);
+        } else {
+            dst.copy_from_slice(row);
+        }
     }
 }
 
@@ -508,6 +617,58 @@ mod avx2 {
     use super::{MR, NR};
     use std::arch::x86_64::*;
 
+    /// AVX2+FMA 6x16 microkernel reading row `p` of B at `b + offs[p]`.
+    ///
+    /// # Safety
+    /// Requires AVX2 and FMA. `a` holds `kc * 6` floats, `b + offs[p] ..
+    /// + 16` is readable for `p < kc`, and `c` covers a 6x16 block with row
+    /// stride `ldc`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn kernel_6x16_offsets(kc: usize, a: *const f32, b: *const f32, offs: *const usize, c: *mut f32, ldc: usize, acc: bool) {
+        // SAFETY (whole body): pointer ranges guaranteed by the caller.
+        unsafe {
+            let z = _mm256_setzero_ps();
+            let (mut c00, mut c01, mut c10, mut c11, mut c20, mut c21) = (z, z, z, z, z, z);
+            let (mut c30, mut c31, mut c40, mut c41, mut c50, mut c51) = (z, z, z, z, z, z);
+            let mut ap = a;
+            for p in 0..kc {
+                let bp = b.add(*offs.add(p));
+                let b0 = _mm256_loadu_ps(bp);
+                let b1 = _mm256_loadu_ps(bp.add(8));
+                let a0 = _mm256_broadcast_ss(&*ap);
+                c00 = _mm256_fmadd_ps(a0, b0, c00);
+                c01 = _mm256_fmadd_ps(a0, b1, c01);
+                let a1 = _mm256_broadcast_ss(&*ap.add(1));
+                c10 = _mm256_fmadd_ps(a1, b0, c10);
+                c11 = _mm256_fmadd_ps(a1, b1, c11);
+                let a2 = _mm256_broadcast_ss(&*ap.add(2));
+                c20 = _mm256_fmadd_ps(a2, b0, c20);
+                c21 = _mm256_fmadd_ps(a2, b1, c21);
+                let a3 = _mm256_broadcast_ss(&*ap.add(3));
+                c30 = _mm256_fmadd_ps(a3, b0, c30);
+                c31 = _mm256_fmadd_ps(a3, b1, c31);
+                let a4 = _mm256_broadcast_ss(&*ap.add(4));
+                c40 = _mm256_fmadd_ps(a4, b0, c40);
+                c41 = _mm256_fmadd_ps(a4, b1, c41);
+                let a5 = _mm256_broadcast_ss(&*ap.add(5));
+                c50 = _mm256_fmadd_ps(a5, b0, c50);
+                c51 = _mm256_fmadd_ps(a5, b1, c51);
+                ap = ap.add(MR);
+            }
+            let rows = [(c00, c01), (c10, c11), (c20, c21), (c30, c31), (c40, c41), (c50, c51)];
+            for (i, (lo, hi)) in rows.into_iter().enumerate() {
+                let dst = c.add(i * ldc);
+                if acc {
+                    _mm256_storeu_ps(dst, _mm256_add_ps(_mm256_loadu_ps(dst), lo));
+                    _mm256_storeu_ps(dst.add(8), _mm256_add_ps(_mm256_loadu_ps(dst.add(8)), hi));
+                } else {
+                    _mm256_storeu_ps(dst, lo);
+                    _mm256_storeu_ps(dst.add(8), hi);
+                }
+            }
+        }
+    }
+
     /// AVX2+FMA 6x16 microkernel.
     ///
     /// # Safety
@@ -573,6 +734,7 @@ mod avx2 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::kernels::math::Act;
     use crate::par::with_pool;
 
     pub fn naive(m: usize, n: usize, k: usize, a: &MatRef<'_>, b: &MatRef<'_>) -> Vec<f32> {
@@ -614,7 +776,7 @@ pub(crate) mod tests {
             let (ao, bo) = if packed { (AOp::Packed(&pa), BOp::Packed(&pb)) } else { (AOp::Mat(a), BOp::Mat(b)) };
             let ldc = n + 3;
             let mut c = vec![f32::NAN; m * ldc];
-            let epi = Epilogue { bias: Bias::Col(&bias), act: Act::Relu };
+            let epi = Epilogue { bias: Bias::Col(&bias), post: &[crate::kernels::math::EOp::Act(Act::Relu)] };
             sgemm(par, m, n, k, ao, bo, &mut c, ldc, false, &epi);
             for i in 0..m {
                 for j in 0..n {

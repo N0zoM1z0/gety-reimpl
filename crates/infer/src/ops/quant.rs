@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::Ctx;
 use crate::error::{Error, Result, shape_err};
 use crate::kernels::igemm::{IOut, PackedBi, igemm};
-use crate::kernels::math::Act;
+use crate::kernels::math::EOp;
 #[cfg(target_arch = "x86_64")]
 use crate::kernels::{Isa, isa};
 use crate::par::SyncPtr;
@@ -227,11 +227,12 @@ pub(crate) fn matmul_integer(
 }
 
 /// Fused dynamic-quantised linear layer:
-/// `act((MatMulInteger(xq, W, x_zp, w_zp) as f32) * scale + bias)`.
+/// `post((MatMulInteger(xq, W, x_zp, w_zp) as f32) * scale + bias)`.
 pub(crate) struct QLinear {
     pub w: Arc<PackedBi>,
     pub bias: Option<Vec<f32>>,
-    pub act: Act,
+    /// Fused element-wise epilogue.
+    pub post: Vec<EOp>,
 }
 
 impl QLinear {
@@ -251,7 +252,7 @@ impl QLinear {
             ad,
             azp,
             &self.w,
-            IOut::F32 { out: out.data(), scale: s, bias: self.bias.as_deref(), act: self.act },
+            IOut::F32 { out: out.data(), scale: s, bias: self.bias.as_deref(), post: &self.post },
         );
         Ok(out.into_val())
     }
