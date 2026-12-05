@@ -86,5 +86,6 @@ mod proto;
 mod tensor;
 
 pub use error::{Error, Result};
+pub use kernels::math::{argmax, softmax_peak};
 pub use model::{Dim, Model, Options, ValueInfo};
 pub use tensor::{DataType, Tensor};

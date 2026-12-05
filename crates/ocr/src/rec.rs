@@ -83,30 +83,25 @@ pub(crate) fn fill_input(crop: &Rgb, height: usize, width: usize, dst: &mut [f32
     }
 }
 
-/// CTC greedy decoding of one `steps x classes` probability matrix: the
-/// arg-max class per step, repeats collapsed, blanks (class 0) dropped.
-/// Class `i` maps to `dict[i - 1]`; class `dict.len() + 1`, if present, is
-/// a space. Returns the text and the mean probability of the kept steps
-/// (0 if none).
-pub(crate) fn ctc_decode(probs: &[f32], classes: usize, dict: &[String]) -> (String, f32) {
+/// CTC greedy decoding of one `steps x classes` matrix of probabilities
+/// or, with `logits`, of the values before the softmax: the arg-max class
+/// per step, repeats collapsed, blanks (class 0) dropped. Class `i` maps to
+/// `dict[i - 1]`; class `dict.len() + 1`, if present, is a space. Returns
+/// the text and the mean probability of the kept steps (0 if none); from
+/// logits, only the kept steps' probabilities are computed.
+pub(crate) fn ctc_decode(values: &[f32], classes: usize, dict: &[String], logits: bool) -> (String, f32) {
     let mut text = String::new();
     let (mut sum, mut n) = (0f32, 0usize);
     let mut prev = usize::MAX;
-    for row in probs.chunks_exact(classes) {
+    for row in values.chunks_exact(classes) {
         // First maximum, like numpy's argmax.
-        let (mut best, mut p) = (0, row[0]);
-        for (i, &v) in row.iter().enumerate().skip(1) {
-            if v > p {
-                best = i;
-                p = v;
-            }
-        }
+        let Some((best, max)) = gy_infer::argmax(row) else { break };
         if best != 0 && best != prev {
             match dict.get(best - 1) {
                 Some(s) => text.push_str(s),
                 None => text.push(' '),
             }
-            sum += p;
+            sum += if logits { gy_infer::softmax_peak(row, max) } else { max };
             n += 1;
         }
         prev = best;
@@ -134,14 +129,19 @@ mod tests {
         let dict: Vec<String> = ["a", "b", "l"].iter().map(|s| s.to_string()).collect();
         // classes: 0 blank, 1 a, 2 b, 3 l, 4 space
         let seq = [(0, 0.9), (2, 0.8), (2, 0.6), (1, 1.0), (0, 0.9), (3, 0.9), (0, 0.5), (3, 0.7), (4, 0.9), (1, 0.6), (1, 0.9)];
-        let (text, score) = ctc_decode(&onehot(&seq, 5), 5, &dict);
+        let (text, score) = ctc_decode(&onehot(&seq, 5), 5, &dict, false);
         assert_eq!(text, "ball a");
         // Kept steps: b 0.8, a 1.0, l 0.9, l 0.7, space 0.9, a 0.6.
         assert!((score - (0.8 + 1.0 + 0.9 + 0.7 + 0.9 + 0.6) / 6.0).abs() < 1e-6);
-        let (text, score) = ctc_decode(&onehot(&[(0, 0.9), (0, 0.9)], 5), 5, &dict);
+        // The same from logits (ln p, any per-step offset).
+        let logits: Vec<f32> = onehot(&seq, 5).iter().enumerate().map(|(i, p)| p.ln() + (i / 5) as f32).collect();
+        let (text, from_logits) = ctc_decode(&logits, 5, &dict, true);
+        assert_eq!(text, "ball a");
+        assert!((from_logits - score).abs() < 1e-6, "{from_logits} vs {score}");
+        let (text, score) = ctc_decode(&onehot(&[(0, 0.9), (0, 0.9)], 5), 5, &dict, false);
         assert_eq!((text.as_str(), score), ("", 0.0));
         // Ties resolve to the lowest class.
-        let (text, _) = ctc_decode(&[0.1, 0.45, 0.45], 3, &["x".to_string(), "y".to_string()]);
+        let (text, _) = ctc_decode(&[0.1, 0.45, 0.45], 3, &["x".to_string(), "y".to_string()], false);
         assert_eq!(text, "x");
     }
 

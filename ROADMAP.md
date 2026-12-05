@@ -69,7 +69,7 @@ tool. Feature-level status lives in
 ## P6 — Extensibility and deep extraction
 
 - [x] Custom connectors compatible with the reference's Deno SDK and wire protocol (sandboxed runtime downloaded on demand): `gy-connect` + `gy-net`, spec in [07-connectors.md](docs/reverse-engineering/07-connectors.md).
-- [x] OCR on the shared inference layer (open PP-OCRv5 models, cross-platform, `gy-ocr`): images and scanned PDF pages in the deep pass; a 1080p screenshot takes ~1.2–1.8 s on one background thread.
+- [x] OCR on the shared inference layer (open PP-OCRv5 models, cross-platform, `gy-ocr`): images and scanned PDF pages in the deep pass; a 1080p screenshot takes ~1.5 s on one background thread (1.0 s on two).
 - [x] HWP 5 and HWPX, legacy Office, ODF, EPUB, RTF.
 - [x] Cross-platform host: inotify/polling watchers, Unix sockets, the web UI; the desktop shell is Windows-only for now.
 
@@ -98,11 +98,11 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
   three-term content weights the BM25 probe does not pin down
   (`tools/oracle/probe_bm25.py`, 11/13 lists). Needs more probes with
   fresh oracle profiles.
-- **OCR speed** (1080p screenshot 1.2–1.8 s): recognition dominates
-  (~40–55 ms per crop on one thread). In `gy-infer`: the final 18 385-class
-  MatMul + Softmax (~15 %) — greedy CTC needs only the arg-max and its
-  probability, so the softmax over all classes can be skipped; element-wise
-  chains (~23 %); small-channel convolutions.
+- **OCR speed** (1080p screenshot 1.5 s on one thread, 1.0 s on two;
+  both OCR models now at or above ONNX Runtime's speed, `docs/ocr.md`).
+  Further gains in `gy-infer`: element-wise chains (~22 % of a
+  recognition run) fused into the preceding convolutions, the 1×1
+  convolution GEMMs (~60 %), the 120 → 18 385 projection (~10 %).
 - **NTFS volume sources live**: the MFT/USN path is unit-tested on an
   `mkntfs` image but has not run on a real volume (needs elevation or the
   `gy-service` broker).

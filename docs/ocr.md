@@ -143,16 +143,18 @@ scrolling capture) — a property of the model, shared by both references.
 ## Performance
 
 Wall time of `recognize` (median of 5, release build, i9-13900H under
-WSL2 with other work running, load average ~8; `--example ocr`):
+WSL2 with other work running, load average 5–7; `--example ocr`;
+2026-12-05, after the depthwise-convolution rewrite and with the
+recogniser's softmax skipped):
 
 | Image | det input | lines | 1 thread | 2 threads | detection alone (2 t) |
 | --- | --- | --- | --- | --- | --- |
-| single line 540×38 | 896×64 | 1 | 185 ms | 153 ms | 19 ms |
-| paragraph 700×330 (Chinese) | 704×320 | 5 | 510 ms | 437 ms | 76 ms |
-| paragraph 900×310 | 896×320 | 5 | 874 ms | 633 ms | 144 ms |
-| document page 1240×1754 | 736×1056 | 9 | 1433 ms | 885 ms | 323 ms |
-| screenshot 1920×1080 | 1312×736 | 23 | 1821 ms | 1236 ms | 353 ms |
-| photo-sized 6000×4000 | 1088×736 | 3 | 800 ms | 558 ms | 378 ms |
+| single line 540×38 | 896×64 | 1 | 123 ms | 131 ms | 14 ms |
+| paragraph 700×330 (Chinese) | 704×320 | 5 | 403 ms | 277 ms | 76 ms |
+| paragraph 900×310 | 896×320 | 5 | 573 ms | 478 ms | 95 ms |
+| document page 1240×1754 | 736×1056 | 9 | 1138 ms | 820 ms | 293 ms |
+| screenshot 1920×1080 | 1312×736 | 23 | 1523 ms | 979 ms | 409 ms |
+| photo-sized 6000×4000 | 1088×736 | 3 | 692 ms | 497 ms | 399 ms |
 | scrolling capture 1080×6000 | 736×4096, 4 tiles | 180 | — | 13.5–19 s | 1.8–2.5 s |
 
 Peak RSS of the example (2 threads, one image per process): 95 MB for a
@@ -164,17 +166,26 @@ input pixel (234 MB peak for 1312×736 alone, 108 MB for 640×640):
 measurable speed-up and raised the peak to 450–530 MB over repeated calls.
 
 Recognition dominates: the PP-OCRv5 mobile recogniser costs ~2.5 GFLOP
-per 320 px of line width (about 40–55 ms single-threaded for one
-48×320 crop, ~120–175 ms for a 960 px line), so time grows with the
-amount of text: the 23-line screenshot spends ~0.8 s of its 1.2 s there.
-The 1920×1080 target of well under a second on two threads is met for
-detection (0.35 s) and for screens with little text, not for text-dense
-ones. Model-level comparison with ONNX Runtime 1.32 (one thread, same
-moment): detector 736×1312 gy-infer 445 ms vs ORT 621 ms; recogniser
-48×320 gy-infer 41–56 ms vs ORT 34–36 ms, 48×960 117–174 ms vs 114–118 ms.
-`GY_INFER_PROFILE=1` shows element-wise (`Pointwise`/`Binary`) steps at
-~23 % and the 18 385-class projection + softmax at ~15 % of a
-recognition run — the places where gy-infer could still gain.
+per 320 px of line width (about 31–38 ms single-threaded for one
+48×320 crop), so time grows with the amount of text: the 23-line
+screenshot spends ~0.6 s of its ~1 s there. The 1920×1080 target of
+about a second on two threads is met. Model-level comparison with ONNX
+Runtime 1.32 (one thread, same machine and hour): detector 736×1312
+gy-infer 360–420 ms vs ORT 670–720 ms; recogniser 48×320 gy-infer
+31–38 ms vs ORT 35 ms.
+
+What changed the recogniser (2026-12-05): its 5×5 depthwise
+convolutions (240 and 480 channels on 12×80 and 6×80 maps) ran at ~16
+GFLOP/s, a third of ONNX Runtime's speed, because every kernel tap
+re-read and re-wrote the output row. They now copy each input row once
+into zero-padded column-phase rows and accumulate a whole output row over
+all taps in up to 12 AVX2 registers (0.71 → 0.25 ms per layer; the
+detector's 3×3 depthwise layers gain 1.4–1.9×). The final softmax over
+18 385 classes is skipped (`Options::output_logits`): greedy CTC takes
+the arg-max of the logits and computes `1 / Σ exp(x − max)` only for the
+steps it keeps, with identical text and scores. `GY_INFER_PROFILE=1` now
+shows convolutions at ~61 % (mostly 1×1, at ONNX Runtime's speed),
+element-wise steps at ~22 % and the 120 → 18 385 projection at ~10 %.
 
 ## Limitations
 

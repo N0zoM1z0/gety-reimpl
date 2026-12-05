@@ -235,6 +235,7 @@ impl ConvOp {
                 let mult = cout_g;
                 let op = SyncPtr::new(od);
                 let geo = Geo { h, w: wd, oh, ow, kh, kw, win: &self.win, pads };
+                let plan = DwPlan::new(&geo);
                 let body = |r: std::ops::Range<usize>| {
                     for t in r {
                         let (ni, co) = (t / cout, t % cout);
@@ -242,7 +243,7 @@ impl ConvOp {
                         let src = &xd[(ni * cin + ci) * ihw..][..ihw];
                         // SAFETY: each (n, c) plane is written by one task.
                         let dst = unsafe { op.slice((ni * cout + co) * ohw, ohw) };
-                        depthwise_plane(src, &taps[co * kh * kw..(co + 1) * kh * kw], bias.map_or(0.0, |b| b[co]), &geo, dst);
+                        depthwise_plane(src, &taps[co * kh * kw..(co + 1) * kh * kw], bias.map_or(0.0, |b| b[co]), &geo, &plan, dst);
                         apply_ops(dst, &self.post);
                     }
                 };
@@ -450,106 +451,220 @@ impl Geo<'_> {
 
 thread_local! {
     /// Per-thread scratch of the convolution kernels (GEMM output blocks,
-    /// depthwise column phases).
+    /// depthwise padded phase rows).
     static PANELS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Direct depthwise convolution of one plane. Strided convolutions first
-/// split the plane's columns into stride phases so every kernel tap reads
-/// a contiguous run of one phase row.
-fn depthwise_plane(src: &[f32], taps: &[f32], bias: f32, g: &Geo<'_>, dst: &mut [f32]) {
-    PANELS.with_borrow_mut(|scratch| {
-        #[cfg(target_arch = "x86_64")]
-        if isa() >= Isa::Avx2 {
-            // SAFETY: AVX2 and FMA were detected at runtime.
-            unsafe { depthwise_plane_avx2(src, taps, bias, g, dst, scratch) };
-            return;
+/// Zero columns after every phase row of the depthwise layout: a row
+/// kernel may read one vector block past the last output column.
+const DW_SLACK: usize = 16;
+
+/// Where every output row of a depthwise convolution reads: the same for
+/// all planes of one call.
+struct DwPlan {
+    /// Entries per phase row (output width + widest tap offset + slack).
+    wq: usize,
+    /// Per output row, its range of `taps`.
+    rows: Vec<std::ops::Range<usize>>,
+    /// `(offset of the tap's first input in the phase rows, tap index)`.
+    taps: Vec<(usize, usize)>,
+}
+
+impl DwPlan {
+    fn new(g: &Geo<'_>) -> DwPlan {
+        let (sw, dw) = (g.win.strides[1], g.win.dilations[1]);
+        // Input row r, phase p, entry q holds input column q·sw + p − pads[1].
+        let wq = g.ow + (g.kw - 1) * dw / sw + DW_SLACK;
+        let mut taps = Vec::with_capacity(g.oh * g.kh * g.kw);
+        let rows = (0..g.oh)
+            .map(|y| {
+                let start = taps.len();
+                for i in 0..g.kh {
+                    let Some(ir) = g.in_row(y, i) else { continue };
+                    for j in 0..g.kw {
+                        let c = j * dw;
+                        taps.push(((ir * sw + c % sw) * wq + c / sw, i * g.kw + j));
+                    }
+                }
+                start..taps.len()
+            })
+            .collect();
+        DwPlan { wq, rows, taps }
+    }
+}
+
+/// Direct depthwise convolution of one plane.
+///
+/// The plane's rows are first copied into zero-padded column-phase rows
+/// (one phase per column stride), so every kernel tap reads a contiguous
+/// run without bounds checks. Each output row is then accumulated over
+/// all its taps in registers and written once.
+fn depthwise_plane(src: &[f32], taps: &[f32], bias: f32, g: &Geo<'_>, plan: &DwPlan, dst: &mut [f32]) {
+    let sw = g.win.strides[1];
+    let wq = plan.wq;
+    PANELS.with_borrow_mut(|buf| {
+        if buf.len() < g.h * sw * wq {
+            buf.resize(g.h * sw * wq, 0.0);
         }
-        depthwise_plane_impl(src, taps, bias, g, dst, scratch);
+        for (srow, rows) in src.chunks_exact(g.w).zip(buf.chunks_exact_mut(sw * wq)) {
+            split_phase_row(srow, sw, g.pads[1], rows);
+        }
+        let buf = &buf[..g.h * sw * wq];
+        for (y, range) in plan.rows.iter().enumerate() {
+            let row_taps = &plan.taps[range.clone()];
+            let out = &mut dst[y * g.ow..(y + 1) * g.ow];
+            #[cfg(target_arch = "x86_64")]
+            if isa() >= Isa::Avx2 {
+                // SAFETY: AVX2 and FMA were detected at runtime; every tap
+                // offset plus `ow + 8` lies inside its phase row (`wq`
+                // covers the widest tap offset plus DW_SLACK) and every
+                // tap index inside `taps`.
+                unsafe { depthwise_row_avx2(buf, row_taps, taps, bias, out) };
+                continue;
+            }
+            depthwise_row(buf, row_taps, taps, bias, out);
+        }
     });
 }
 
-/// The portable body compiled with AVX2 enabled (same arithmetic, wider
-/// vectors).
+/// Splits one input row into `sw` zero-padded phase rows of `rows.len() /
+/// sw` entries: entry `q` of phase `p` is column `q·sw + p − pl`.
+fn split_phase_row(srow: &[f32], sw: usize, pl: usize, rows: &mut [f32]) {
+    let wq = rows.len() / sw;
+    let w = srow.len();
+    // Zeroes `row` outside `at..at + n` (clipped) and returns that range.
+    fn frame(row: &mut [f32], at: usize, n: usize) -> std::ops::Range<usize> {
+        let at = at.min(row.len());
+        let end = at + n.min(row.len() - at);
+        row[..at].fill(0.0);
+        row[end..].fill(0.0);
+        at..end
+    }
+    match sw {
+        1 => {
+            let r = frame(rows, pl, w);
+            let n = r.len();
+            rows[r].copy_from_slice(&srow[..n]);
+        }
+        2 => {
+            // Even columns 2t go to phase pl % 2 at t + pl / 2, odd ones to
+            // the other phase at t + (pl + 1) / 2.
+            let (r0, r1) = rows.split_at_mut(wq);
+            let (even, odd) = if pl % 2 == 0 { (r0, r1) } else { (r1, r0) };
+            let re = frame(even, pl / 2, w.div_ceil(2));
+            let ro = frame(odd, pl.div_ceil(2), w / 2);
+            let (even, odd) = (&mut even[re], &mut odd[ro]);
+            let pairs = odd.len().min(even.len());
+            for ((e, o), p) in even[..pairs].iter_mut().zip(odd[..pairs].iter_mut()).zip(srow.chunks_exact(2)) {
+                *e = p[0];
+                *o = p[1];
+            }
+            for (t, e) in even.iter_mut().enumerate().skip(pairs) {
+                *e = srow[2 * t];
+            }
+            for (t, o) in odd.iter_mut().enumerate().skip(pairs) {
+                *o = srow[2 * t + 1];
+            }
+        }
+        _ => {
+            rows.fill(0.0);
+            for (c, &v) in srow.iter().enumerate() {
+                let pc = c + pl;
+                if pc / sw < wq {
+                    rows[(pc % sw) * wq + pc / sw] = v;
+                }
+            }
+        }
+    }
+}
+
+/// One output row of a depthwise convolution:
+/// `out[x] = bias + Σ weights[t]·buf[o + x]` over the row's `(o, t)` taps.
+fn depthwise_row(buf: &[f32], taps: &[(usize, usize)], weights: &[f32], bias: f32, out: &mut [f32]) {
+    const B: usize = 16;
+    let mut x = 0;
+    while x < out.len() {
+        let mut acc = [bias; B];
+        for &(o, t) in taps {
+            let w = weights[t];
+            let r = &buf[o + x..o + x + B];
+            for (a, &v) in acc.iter_mut().zip(r) {
+                *a += w * v;
+            }
+        }
+        let n = B.min(out.len() - x);
+        out[x..x + n].copy_from_slice(&acc[..n]);
+        x += B;
+    }
+}
+
+/// AVX2+FMA version of [`depthwise_row`]: the row is cut into blocks of
+/// at most 12 vectors, each accumulated over every tap in registers
+/// (enough independent chains to cover the FMA latency).
+///
+/// # Safety
+/// Requires AVX2 and FMA, `buf[o + x]` readable for every tap offset `o`
+/// and `x < out.len().next_multiple_of(8)`, and every tap index inside
+/// `weights`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn depthwise_plane_avx2(src: &[f32], taps: &[f32], bias: f32, g: &Geo<'_>, dst: &mut [f32], scratch: &mut Vec<f32>) {
-    depthwise_plane_impl(src, taps, bias, g, dst, scratch);
-}
-
-/// Writes the stride phases of one input row: phase `p` (columns
-/// `p, p + sw, ...`, zero padded to `wqs`) goes to `out[at(p)..]`.
-#[inline(always)]
-fn split_phases(row: &[f32], sw: usize, at: impl Fn(usize) -> usize, wqs: usize, out: &mut [f32]) {
-    if sw == 2 {
-        let (e, o) = (at(0), at(1));
-        let pairs = row.len() / 2;
-        for (t, pair) in row.chunks_exact(2).enumerate() {
-            out[e + t] = pair[0];
-            out[o + t] = pair[1];
+unsafe fn depthwise_row_avx2(buf: &[f32], taps: &[(usize, usize)], weights: &[f32], bias: f32, out: &mut [f32]) {
+    let nv = out.len().div_ceil(8);
+    let per = nv.div_ceil(nv.div_ceil(12).max(1));
+    let mut v0 = 0;
+    while v0 < nv {
+        let n = per.min(nv - v0);
+        // SAFETY: as for this function; the block starts at column 8·v0.
+        unsafe {
+            match n {
+                1 => dw_block_avx2::<1>(buf, taps, weights, bias, out, v0 * 8),
+                2 => dw_block_avx2::<2>(buf, taps, weights, bias, out, v0 * 8),
+                3 => dw_block_avx2::<3>(buf, taps, weights, bias, out, v0 * 8),
+                4 => dw_block_avx2::<4>(buf, taps, weights, bias, out, v0 * 8),
+                5 => dw_block_avx2::<5>(buf, taps, weights, bias, out, v0 * 8),
+                6 => dw_block_avx2::<6>(buf, taps, weights, bias, out, v0 * 8),
+                7 => dw_block_avx2::<7>(buf, taps, weights, bias, out, v0 * 8),
+                8 => dw_block_avx2::<8>(buf, taps, weights, bias, out, v0 * 8),
+                9 => dw_block_avx2::<9>(buf, taps, weights, bias, out, v0 * 8),
+                10 => dw_block_avx2::<10>(buf, taps, weights, bias, out, v0 * 8),
+                11 => dw_block_avx2::<11>(buf, taps, weights, bias, out, v0 * 8),
+                _ => dw_block_avx2::<12>(buf, taps, weights, bias, out, v0 * 8),
+            }
         }
-        out[e + pairs..e + wqs].fill(0.0);
-        out[o + pairs..o + wqs].fill(0.0);
-        if row.len() % 2 == 1 {
-            out[e + pairs] = row[row.len() - 1];
-        }
-        return;
-    }
-    for p in 0..sw {
-        let dst = &mut out[at(p)..at(p) + wqs];
-        for (t, v) in dst.iter_mut().enumerate() {
-            let c = t * sw + p;
-            *v = if c < row.len() { row[c] } else { 0.0 };
-        }
+        v0 += n;
     }
 }
 
-#[inline(always)]
-fn depthwise_plane_impl(src: &[f32], taps: &[f32], bias: f32, g: &Geo<'_>, dst: &mut [f32], scratch: &mut Vec<f32>) {
-    let (sw, dw) = (g.win.strides[1], g.win.dilations[1]);
-    let pl = g.pads[1] as isize;
-    let wqs = g.w.div_ceil(sw);
-    let phases: &[f32] = if sw == 1 {
-        src
-    } else {
-        if scratch.len() < sw * g.h * wqs {
-            scratch.resize(sw * g.h * wqs, 0.0);
+/// `N` vectors of output columns from `x0`, accumulated over every tap.
+///
+/// # Safety
+/// See [`depthwise_row_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn dw_block_avx2<const N: usize>(buf: &[f32], taps: &[(usize, usize)], weights: &[f32], bias: f32, out: &mut [f32], x0: usize) {
+    use std::arch::x86_64::*;
+    // SAFETY (whole body): reads stay inside `buf` (caller contract),
+    // full-vector stores inside `out`.
+    unsafe {
+        let bp = buf.as_ptr();
+        let mut acc = [_mm256_set1_ps(bias); N];
+        for &(o, t) in taps {
+            let wv = _mm256_broadcast_ss(weights.get_unchecked(t));
+            let p = bp.add(o + x0);
+            for (k, a) in acc.iter_mut().enumerate() {
+                *a = _mm256_fmadd_ps(wv, _mm256_loadu_ps(p.add(8 * k)), *a);
+            }
         }
-        for r in 0..g.h {
-            split_phases(&src[r * g.w..(r + 1) * g.w], sw, |p| (p * g.h + r) * wqs, wqs, scratch);
-        }
-        &scratch[..sw * g.h * wqs]
-    };
-    // Per kernel column: (phase, offset in the phase row, output range).
-    let cols: Vec<(usize, isize, usize, usize)> = (0..g.kw)
-        .map(|j| {
-            let c = (j * dw) as isize - pl;
-            let p = c.rem_euclid(sw as isize);
-            let base = (c - p) / sw as isize;
-            let len = ((g.w as isize - p).max(0) as usize).div_ceil(sw) as isize;
-            let lo = ((-base).max(0) as usize).min(g.ow);
-            let hi = ((len - base).max(0) as usize).min(g.ow).max(lo);
-            (p as usize, base, lo, hi)
-        })
-        .collect();
-    for y in 0..g.oh {
-        let d = &mut dst[y * g.ow..(y + 1) * g.ow];
-        d.fill(bias);
-        for i in 0..g.kh {
-            let Some(ir) = g.in_row(y, i) else { continue };
-            for (j, &(p, base, lo, hi)) in cols.iter().enumerate() {
-                // A column that only ever reads padding (tiny feature maps
-                // with wide pads) contributes nothing; its offset may even
-                // lie before the row.
-                if hi <= lo {
-                    continue;
-                }
-                let wv = taps[i * g.kw + j];
-                let prow = &phases[(p * g.h + ir) * wqs..(p * g.h + ir + 1) * wqs];
-                let s0 = (lo as isize + base) as usize;
-                for (o, &v) in d[lo..hi].iter_mut().zip(&prow[s0..s0 + (hi - lo)]) {
-                    *o += wv * v;
-                }
+        let ow = out.len();
+        for (k, a) in acc.into_iter().enumerate() {
+            let x = x0 + 8 * k;
+            if x + 8 <= ow {
+                _mm256_storeu_ps(out.as_mut_ptr().add(x), a);
+            } else if x < ow {
+                let mut t = [0f32; 8];
+                _mm256_storeu_ps(t.as_mut_ptr(), a);
+                out[x..].copy_from_slice(&t[..ow - x]);
             }
         }
     }
@@ -768,6 +883,12 @@ mod tests {
             ([1, 4, 2, 1], [4, 1, 5, 5], 4, [1, 1], [1, 1], [2, 2, 2, 2], AutoPad::NotSet),
             ([1, 4, 3, 2], [4, 1, 5, 5], 4, [2, 2], [1, 1], [2, 2, 2, 2], AutoPad::NotSet),
             ([1, 3, 1, 1], [3, 1, 3, 3], 3, [2, 2], [1, 1], [1, 1, 1, 1], AutoPad::NotSet),
+            // Depthwise rows wider than one register block (32 columns),
+            // with partial vectors, column strides and dilations.
+            ([1, 3, 5, 77], [3, 1, 5, 5], 3, [1, 1], [1, 1], [2, 2, 2, 2], AutoPad::NotSet),
+            ([1, 2, 6, 90], [2, 1, 5, 5], 2, [2, 1], [1, 1], [2, 2, 2, 2], AutoPad::NotSet),
+            ([1, 2, 7, 85], [4, 1, 3, 3], 2, [1, 2], [1, 3], [1, 3, 1, 0], AutoPad::NotSet),
+            ([1, 3, 4, 41], [3, 1, 1, 3], 3, [1, 3], [1, 1], [0, 1, 0, 1], AutoPad::NotSet),
         ];
         for threads in [1, 3] {
             crate::par::with_pool(threads, |par| {
@@ -852,33 +973,39 @@ mod tests {
         assert_eq!(p, [1, 0, 1, 1]);
     }
 
-    /// Throughput of the conv shapes that dominate PP-OCR detection:
-    #[allow(clippy::type_complexity)]
+    /// Throughput of the conv shapes that dominate PP-OCR detection and
+    /// recognition (a 48x320 line):
     /// `cargo test -p gy-infer --release --lib conv_throughput -- --ignored --nocapture`
+    #[allow(clippy::type_complexity)]
     #[test]
     #[ignore]
     fn conv_throughput() {
-        let cases: [(&str, [usize; 4], [usize; 4], usize, i64); 5] = [
+        let cases: [(&str, [usize; 4], [usize; 4], usize, i64); 10] = [
             // (name, input NCHW, weight OIHW, group, stride)
             ("3x3 s1 96->24 @160", [1, 96, 160, 160], [24, 96, 3, 3], 1, 1),
             ("3x3 s2 3->16 @640", [1, 3, 640, 640], [16, 3, 3, 3], 1, 2),
             ("dw3x3 s1 16 @320", [1, 16, 320, 320], [16, 1, 3, 3], 16, 1),
             ("dw3x3 s2 32 @320", [1, 32, 320, 320], [32, 1, 3, 3], 32, 2),
             ("1x1 16->32 @320", [1, 16, 320, 320], [32, 16, 1, 1], 1, 1),
+            ("rec 1x1 240->240", [1, 240, 12, 80], [240, 240, 1, 1], 1, 1),
+            ("rec 1x1 480->480", [1, 480, 6, 80], [480, 480, 1, 1], 1, 1),
+            ("rec 1x1 480->480 h3", [1, 480, 3, 80], [480, 480, 1, 1], 1, 1),
+            ("rec dw5x5 240", [1, 240, 12, 80], [240, 1, 5, 5], 240, 1),
+            ("rec dw5x5 480", [1, 480, 6, 80], [480, 1, 5, 5], 480, 1),
         ];
         let mut pool = crate::tensor::Pool::default();
         let par = Par::serial();
         let mut ctx = Ctx { pool: &mut pool, par: &par };
         for (name, xs, ws, group, s) in cases {
             let k = ws[2] as i64;
-            let p = if k == 3 { 1 } else { 0 };
+            let p = k / 2;
             let win = Window::new(&[k, k], Some(&[s, s]), None, Some(&[p, p, p, p]), AutoPad::NotSet).unwrap();
             let mut op = ConvOp { win, group, w_shape: None, weights: None, bias: Some(vals(ws[0], 1.0)), post: Vec::new() };
             op.pack(&Val::from_slice(&ws[..], &vals(ws.iter().product(), 0.3)), &par).unwrap();
             let x = Val::from_slice(&xs[..], &vals(xs.iter().product(), 0.1));
             let mut best = f64::MAX;
             let mut flops = 0.0;
-            for _ in 0..8 {
+            for _ in 0..30 {
                 let t = std::time::Instant::now();
                 let y = op.run(&mut ctx, &x, None, None).unwrap();
                 best = best.min(t.elapsed().as_secs_f64());

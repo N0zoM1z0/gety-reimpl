@@ -284,10 +284,12 @@ impl Ocr {
     pub fn load_with(det: &Path, rec: &Path, rec_yml: &Path, params: Params) -> Result<Ocr, Error> {
         let cfg = rec::read_rec_yml(rec_yml)?;
         let threads = params.threads.max(1);
-        let det = Model::load_with(det, Options { threads, keep_buffers: params.keep_buffers })?;
+        let det = Model::load_with(det, Options { threads, keep_buffers: params.keep_buffers, ..Options::default() })?;
         // Crops are recognised on `threads` threads in parallel, each run
         // single-threaded: faster than splitting one small run across threads.
-        let rec = Model::load_with(rec, Options { threads: 1, keep_buffers: params.keep_buffers / 4 })?;
+        // Greedy CTC needs no normalised probabilities: the recogniser's
+        // final softmax is skipped and applied only to the kept steps.
+        let rec = Model::load_with(rec, Options { threads: 1, keep_buffers: params.keep_buffers / 4, output_logits: true })?;
         for (m, what, rank) in [(&det, "detector", 4), (&rec, "recogniser", 3)] {
             if m.inputs().len() != 1 || m.outputs().is_empty() {
                 return Err(Error::Config(format!("{what} must have one input and an output")));
@@ -425,14 +427,15 @@ impl Ocr {
         }
         let input = Tensor::F32 { shape: vec![n, 3, h, w], data };
         let out = run_model(&self.rec, input)?;
-        let (_, probs) = out.into_iter().next().ok_or_else(|| Error::Config("recogniser returned nothing".into()))?;
+        let (name, probs) = out.into_iter().next().ok_or_else(|| Error::Config("recogniser returned nothing".into()))?;
+        let logits = self.rec.returns_logits(&name);
         let shape = probs.shape().to_vec();
         if shape.len() != 3 || shape[0] != n {
             return Err(Error::Config(format!("recogniser output shape {shape:?}")));
         }
         check_classes(shape[2], self.cfg.dict.len())?;
         let probs = probs.into_f32().ok_or_else(|| Error::Config("recogniser output is not f32".into()))?;
-        Ok(probs.chunks_exact(shape[1] * shape[2]).map(|p| rec::ctc_decode(p, shape[2], &self.cfg.dict)).collect())
+        Ok(probs.chunks_exact(shape[1] * shape[2]).map(|p| rec::ctc_decode(p, shape[2], &self.cfg.dict, logits)).collect())
     }
 }
 

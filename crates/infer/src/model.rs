@@ -22,13 +22,20 @@ pub struct Options {
     /// Upper bound for intermediate buffers kept between runs (bytes).
     /// Larger buffers are released after each run.
     pub keep_buffers: usize,
+    /// Return a graph output computed by a final `Softmax` over its last
+    /// axis as that softmax's input (the logits), skipping the
+    /// normalisation; [`Model::returns_logits`] tells which outputs.
+    /// Greedy decoders need only the arg-max of each row and the
+    /// probability of the few rows they keep ([`argmax`](crate::argmax),
+    /// [`softmax_peak`](crate::softmax_peak)).
+    pub output_logits: bool,
 }
 
 impl Default for Options {
     /// Up to 4 threads and 64 MiB of retained buffers.
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
-        Self { threads, keep_buffers: 64 << 20 }
+        Self { threads, keep_buffers: 64 << 20, output_logits: false }
     }
 }
 
@@ -86,6 +93,8 @@ pub struct Model {
     pools: Mutex<Vec<Pool>>,
     profile: bool,
     op_types: Vec<String>,
+    /// Outputs returned before their final softmax.
+    logits: Vec<String>,
 }
 
 impl std::fmt::Debug for Model {
@@ -359,6 +368,7 @@ impl Model {
         }
         op_types.sort();
         drop(loader);
+        let logits = if opts.output_logits { graph.skip_output_softmax(&outputs) } else { Vec::new() };
         graph.toposort()?;
         graph.fold_constants()?;
         let plan = with_pool(opts.threads, |par| -> Result<Plan> {
@@ -367,7 +377,7 @@ impl Model {
             Ok(graph.into_plan())
         })?;
         let profile = std::env::var_os("GY_INFER_PROFILE").is_some_and(|v| v != "0");
-        Ok(Model { plan, inputs, outputs, opts, pools: Mutex::new(Vec::new()), profile, op_types })
+        Ok(Model { plan, inputs, outputs, opts, pools: Mutex::new(Vec::new()), profile, op_types, logits })
     }
 
     /// Declared graph inputs (initializers excluded).
@@ -378,6 +388,12 @@ impl Model {
     /// Declared graph outputs.
     pub fn outputs(&self) -> &[ValueInfo] {
         &self.outputs
+    }
+
+    /// Whether output `name` is returned as logits, before its final
+    /// softmax ([`Options::output_logits`]).
+    pub fn returns_logits(&self, name: &str) -> bool {
+        self.logits.iter().any(|n| n == name)
     }
 
     /// The options the model was loaded with.
@@ -562,5 +578,99 @@ impl Model {
                 Ok((name.clone(), Tensor::from_val(v)?))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal protobuf writer for hand-built test models.
+    #[derive(Default)]
+    struct Pb(Vec<u8>);
+
+    impl Pb {
+        fn varint(&mut self, mut v: u64) -> &mut Self {
+            while v >= 0x80 {
+                self.0.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            self.0.push(v as u8);
+            self
+        }
+        fn int(&mut self, field: u64, v: u64) -> &mut Self {
+            self.varint(field << 3).varint(v)
+        }
+        fn bytes(&mut self, field: u64, b: &[u8]) -> &mut Self {
+            self.varint(field << 3 | 2).varint(b.len() as u64);
+            self.0.extend_from_slice(b);
+            self
+        }
+        fn msg(&mut self, field: u64, m: &Pb) -> &mut Self {
+            self.bytes(field, &m.0)
+        }
+    }
+
+    /// `ValueInfoProto` of a float tensor.
+    fn float_info(name: &str, dims: &[u64]) -> Pb {
+        let mut shape = Pb::default();
+        for &d in dims {
+            shape.msg(1, Pb::default().int(1, d));
+        }
+        let mut tensor = Pb::default();
+        tensor.int(1, 1).msg(2, &shape);
+        let mut ty = Pb::default();
+        ty.msg(1, &tensor);
+        let mut vi = Pb::default();
+        vi.bytes(1, name.as_bytes()).msg(2, &ty);
+        vi
+    }
+
+    /// `x [2, 3] → Softmax(axis) → y`, opset 13.
+    fn softmax_model(axis: i64) -> Vec<u8> {
+        let mut attr = Pb::default();
+        attr.bytes(1, b"axis").int(3, axis as u64).int(20, 2);
+        let mut node = Pb::default();
+        node.bytes(1, b"x").bytes(2, b"y").bytes(4, b"Softmax").msg(5, &attr);
+        let mut graph = Pb::default();
+        graph.msg(1, &node).bytes(2, b"g").msg(11, &float_info("x", &[2, 3])).msg(12, &float_info("y", &[2, 3]));
+        let mut opset = Pb::default();
+        opset.bytes(1, b"").int(2, 13);
+        let mut model = Pb::default();
+        model.int(1, 7).msg(7, &graph).msg(8, &opset);
+        model.0
+    }
+
+    fn run(axis: i64, output_logits: bool) -> (Model, Vec<f32>) {
+        let opts = Options { threads: 1, output_logits, ..Options::default() };
+        let m = Model::from_bytes(softmax_model(axis), opts).unwrap();
+        let x = Tensor::F32 { shape: vec![2, 3], data: vec![1.0, 2.0, 3.0, 0.5, -1.0, 4.0] };
+        let out = m.run(&[("x", x)]).unwrap();
+        assert_eq!(out[0].0, "y");
+        let y = out.into_iter().next().unwrap().1.into_f32().unwrap();
+        (m, y)
+    }
+
+    #[test]
+    fn output_logits_skips_a_final_softmax() {
+        let (m, y) = run(-1, true);
+        assert!(m.returns_logits("y"));
+        assert_eq!(y, [1.0, 2.0, 3.0, 0.5, -1.0, 4.0]);
+        let (m, y) = run(1, true);
+        assert!(m.returns_logits("y"));
+        assert_eq!(y[2], 3.0);
+        // The peak probability of the logits equals the softmax's maximum.
+        let (m, p) = run(-1, false);
+        assert!(!m.returns_logits("y"));
+        for row in 0..2 {
+            let logits = &[1.0, 2.0, 3.0, 0.5, -1.0, 4.0][row * 3..row * 3 + 3];
+            let (i, max) = crate::argmax(logits).unwrap();
+            assert_eq!(i, 2);
+            assert!((crate::softmax_peak(logits, max) - p[row * 3 + 2]).abs() < 1e-6);
+        }
+        // Not over the last axis: kept.
+        let (m, y) = run(0, true);
+        assert!(!m.returns_logits("y"));
+        assert!((y[0] + y[3] - 1.0).abs() < 1e-6);
     }
 }

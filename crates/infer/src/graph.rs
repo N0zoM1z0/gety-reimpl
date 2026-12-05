@@ -102,6 +102,31 @@ impl Graph {
         Some(i)
     }
 
+    /// Makes every graph output computed by `Softmax` over its last axis
+    /// (per the declared output rank) the softmax's input instead and
+    /// removes the softmax; returns the names of those outputs.
+    pub fn skip_output_softmax(&mut self, declared: &[crate::model::ValueInfo]) -> Vec<String> {
+        let mut skipped = Vec::new();
+        for k in 0..self.outputs.len() {
+            let (name, id) = self.outputs[k].clone();
+            let rank = declared.iter().find(|v| v.name == name).and_then(|v| v.shape.as_ref()).map(Vec::len);
+            let Some(i) = self.nodes.iter().position(|n| n.as_ref().is_some_and(|n| n.outputs.first() == Some(&Some(id)))) else { continue };
+            let node = self.nodes[i].as_ref().expect("found above");
+            let Op::Softmax { axis, log: false, .. } = node.op else { continue };
+            let last = axis == -1 || rank.is_some_and(|r| r > 0 && axis == r as i64 - 1);
+            let Some(Some(input)) = node.inputs.first().copied() else { continue };
+            let used_elsewhere = self.outputs.iter().enumerate().any(|(j, o)| j != k && o.1 == id)
+                || self.nodes.iter().flatten().any(|n| n.inputs.contains(&Some(id)));
+            if !last || used_elsewhere {
+                continue;
+            }
+            self.outputs[k].1 = input;
+            self.nodes[i] = None;
+            skipped.push(name);
+        }
+        skipped
+    }
+
     /// Sorts nodes topologically and checks that every input is defined.
     pub fn toposort(&mut self) -> Result<()> {
         let nodes: Vec<Node> = self.nodes.drain(..).flatten().collect();

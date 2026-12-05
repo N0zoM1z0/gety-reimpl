@@ -26,8 +26,13 @@ load time with `Error::Unsupported`.
   (i16 widening + `vpmaddwd`, never the saturating `vpmaddubsw`);
   convolutions as GEMMs without im2col (the padded input is split into
   stride phases and the microkernel reads shifted windows through an
-  offset table) and a direct depthwise kernel. Portable fallbacks for every
-  path (aarch64 uses them).
+  offset table) and a direct depthwise kernel (input rows copied once into
+  zero-padded stride-phase rows, each output row accumulated over all taps
+  in registers). Portable fallbacks for every path (aarch64 uses them).
+- **Logits.** `Options::output_logits` returns an output computed by a
+  final softmax over its last axis as the softmax's input; `argmax` and
+  `softmax_peak` give a greedy decoder the arg-max and the probability of
+  the rows it keeps (gy-ocr's CTC decoding uses them).
 - **Threads.** One fork-join pool per `run` built on `std::thread::scope`;
   `Model` is `Sync`.
 

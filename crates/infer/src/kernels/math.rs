@@ -166,6 +166,34 @@ pub(crate) fn act_inplace(x: &mut [f32], act: Act) {
     }
 }
 
+/// Index and value of the first maximum of `x` (`None` if empty; NaNs are
+/// never picked).
+pub fn argmax(x: &[f32]) -> Option<(usize, f32)> {
+    #[cfg(target_arch = "x86_64")]
+    if isa() >= Isa::Avx2 && x.len() >= 8 {
+        // SAFETY: AVX2 detected at runtime; the slice has at least 8 values.
+        return Some(unsafe { avx2::argmax(x) });
+    }
+    let mut best: Option<(usize, f32)> = None;
+    for (i, &v) in x.iter().enumerate() {
+        if best.is_none_or(|(_, b)| v > b) {
+            best = Some((i, v));
+        }
+    }
+    best
+}
+
+/// The softmax probability of the maximum `max` of `x`: `1 / Σ exp(x − max)`
+/// (computed as [`softmax_row`] computes it).
+pub fn softmax_peak(x: &[f32], max: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if isa() >= Isa::Avx2 {
+        // SAFETY: AVX2 and FMA were detected at runtime.
+        return 1.0 / unsafe { avx2::exp_sum(x, max) };
+    }
+    1.0 / x.iter().map(|&v| (v - max).exp()).sum::<f32>()
+}
+
 /// In-place softmax of one row: `exp(x - max) / sum`.
 pub(crate) fn softmax_row(x: &mut [f32]) {
     if x.is_empty() {
@@ -339,6 +367,69 @@ pub(crate) mod avx2 {
         // SAFETY: 8-element buffer.
         unsafe { _mm256_storeu_ps(l.as_mut_ptr(), m) };
         l.iter().chain(chunks.remainder()).copied().fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// First maximum: per-lane maxima with their first indices, then the
+    /// smallest index among the lanes holding the overall maximum.
+    ///
+    /// # Safety
+    /// Requires AVX2 and `x.len() >= 8`.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn argmax(x: &[f32]) -> (usize, f32) {
+        // SAFETY (whole body): loads of full 8-element chunks only.
+        unsafe {
+            let mut best = _mm256_loadu_ps(x.as_ptr());
+            let mut best_i = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            let mut idx = best_i;
+            let eight = _mm256_set1_epi32(8);
+            let mut chunks = x[8..].chunks_exact(8);
+            for c in &mut chunks {
+                idx = _mm256_add_epi32(idx, eight);
+                let v = _mm256_loadu_ps(c.as_ptr());
+                let gt = _mm256_cmp_ps::<_CMP_GT_OQ>(v, best);
+                best = _mm256_blendv_ps(best, v, gt);
+                best_i = _mm256_blendv_epi8(best_i, idx, _mm256_castps_si256(gt));
+            }
+            let (mut vals, mut ids) = ([0f32; 8], [0i32; 8]);
+            _mm256_storeu_ps(vals.as_mut_ptr(), best);
+            _mm256_storeu_si256(ids.as_mut_ptr().cast(), best_i);
+            let (mut bi, mut bv) = (usize::MAX, f32::NEG_INFINITY);
+            for (&v, &i) in vals.iter().zip(&ids) {
+                if v > bv || (v == bv && (i as usize) < bi) {
+                    (bi, bv) = (i as usize, v);
+                }
+            }
+            let tail = x.len() - chunks.remainder().len();
+            for (k, &v) in chunks.remainder().iter().enumerate() {
+                if v > bv {
+                    (bi, bv) = (tail + k, v);
+                }
+            }
+            (bi, bv)
+        }
+    }
+
+    /// `Σ exp(x − max)`, summed like [`exp_sub_sum`] without storing.
+    ///
+    /// # Safety
+    /// Requires AVX2 and FMA.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn exp_sum(x: &[f32], max: f32) -> f32 {
+        let m = _mm256_set1_ps(max);
+        let mut acc = _mm256_setzero_ps();
+        let mut chunks = x.chunks_exact(8);
+        for c in &mut chunks {
+            // SAFETY: `c` has exactly 8 elements.
+            unsafe { acc = _mm256_add_ps(acc, exp(_mm256_sub_ps(_mm256_loadu_ps(c.as_ptr()), m))) };
+        }
+        let mut lanes = [0f32; 8];
+        // SAFETY: `lanes` has 8 elements.
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+        let mut sum: f32 = lanes.iter().sum();
+        for &v in chunks.remainder() {
+            sum += (v - max).exp();
+        }
+        sum
     }
 
     #[target_feature(enable = "avx2")]
@@ -591,6 +682,33 @@ mod tests {
                 let r = act.apply(x);
                 assert!((a - r).abs() <= 2e-6 * (1.0 + r.abs()), "{act:?}({x}) = {a}, want {r}");
             }
+        }
+    }
+
+    #[test]
+    fn argmax_takes_the_first_maximum() {
+        for n in [1usize, 7, 8, 9, 31, 64, 18385] {
+            let mut x: Vec<f32> = (0..n).map(|i| ((i * 7919 % 1013) as f32 * 0.37).sin()).collect();
+            let naive = |x: &[f32]| x.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b });
+            assert_eq!(argmax(&x), Some(naive(&x)), "n = {n}");
+            // Ties: the lowest index wins, wherever the copies sit.
+            for at in [n / 3, n - 1] {
+                let m = naive(&x).1;
+                x[at] = m;
+                assert_eq!(argmax(&x), Some(naive(&x)), "n = {n}, tie at {at}");
+            }
+        }
+        assert_eq!(argmax(&[]), None);
+    }
+
+    #[test]
+    fn softmax_peak_matches_softmax_row() {
+        for n in [5usize, 8, 100, 18385] {
+            let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.913).cos() * 6.0).collect();
+            let mut s = x.clone();
+            softmax_row(&mut s);
+            let (i, m) = argmax(&x).unwrap();
+            assert_eq!(softmax_peak(&x, m), s[i], "n = {n}");
         }
     }
 
