@@ -63,7 +63,7 @@ pub trait SemanticIndex: Send + Sync {
     fn index(&self, key: u64, title: &str, text: &str, full: bool);
     fn delete(&self, key: u64);
     /// Best documents for a query: `(key, similarity)`, best first.
-    fn search(&self, query: &str, filter: &dyn Fn(u64) -> bool, k: usize) -> Vec<(u64, f32)>;
+    fn search(&self, query: &str, filter: &(dyn Fn(u64) -> bool + Sync), k: usize) -> Vec<(u64, f32)>;
     fn progress(&self) -> SemanticProgress;
     /// Whether the model is loaded and queries can be answered.
     fn ready(&self) -> bool;

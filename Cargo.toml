@@ -9,6 +9,7 @@ members = [
     "crates/service",
     "crates/text",
     "crates/search",
+    "crates/vector",
     "crates/host",
     "crates/runtime",
     "crates/cli",
@@ -31,6 +32,7 @@ gy-ntfs = { path = "crates/ntfs" }
 gy-search = { path = "crates/search" }
 gy-text = { path = "crates/text" }
 gy-host = { path = "crates/host" }
+gy-vector = { path = "crates/vector" }
 gy-runtime = { path = "crates/runtime" }
 
 [workspace.lints.rust]
