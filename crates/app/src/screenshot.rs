@@ -129,6 +129,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         hints: t(S::Hints),
         preview: preview.then_some((&state, preview_scroll)),
         image: None,
+        pdf_pages: &[],
         sys: SysView::Off,
         now,
         offset_secs: offset,

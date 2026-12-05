@@ -54,5 +54,10 @@ if [[ "${MODE}" != "--selftest-only" ]]; then
 fi
 
 if [[ "${MODE}" != "--shots-only" ]]; then
+  # The PDF preview checks need a Windows PDFium build (skipped without one).
+  PDFIUM_WIN="${ROOT_DIR}/re-cache/pdfium-win/bin/pdfium.dll"
+  if [[ -z "${GY_PDFIUM:-}" && -f "${PDFIUM_WIN}" ]]; then
+    export GY_PDFIUM="${PDFIUM_WIN}" WSLENV="${WSLENV:+${WSLENV}:}GY_PDFIUM/p"
+  fi
   cargo test --release --target "${TARGET}" -p gy-app --test hidden_selftest -- --nocapture 2>&1 | tee "${OUT}/selftest.txt"
 fi

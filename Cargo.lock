@@ -199,6 +199,7 @@ version = "0.1.0"
 dependencies = [
  "gy-catalog",
  "gy-core",
+ "gy-extract",
  "gy-host",
  "gy-runtime",
  "serde_json",

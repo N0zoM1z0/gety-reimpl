@@ -10,7 +10,11 @@
 //! text out with DirectWrite so the UI thread only draws.
 //!
 //! Image results are decoded on the preview worker too (WIC, scaled to the
-//! pane); only the current preview's pixels and bitmap are kept. A system
+//! pane); only the current preview's pixels and bitmap are kept. PDF
+//! results show their pages: the preview worker lays them out (PDFium page
+//! sizes, the first page holding a query term), a page worker renders the
+//! pages in view with their highlights, and the window keeps only the
+//! pages near the view. A system
 //! preview handler (F3 or the pane's button) draws into a child window
 //! over the pane's body and is unloaded when the selection changes or the
 //! window hides. Dragging a row starts an OLE drag of the file.
@@ -55,6 +59,12 @@ pub const WM_SW_KEY: u32 = WM_APP + 22;
 const WM_SW_STATUS: u32 = WM_APP + 23;
 /// Unload the system preview handlers queued by `close_system_preview`.
 const WM_SW_UNLOAD: u32 = WM_APP + 24;
+/// A PDF page was rendered (`wparam` = preview sequence number).
+const WM_SW_PAGE: u32 = WM_APP + 25;
+/// Pages of a PDF preview scanned for the first query term.
+const PDF_SCAN_PAGES: usize = 300;
+/// PDF pages kept on either side of the view.
+const PDF_KEEP: usize = 1;
 pub const KEY_CTRL: isize = 1;
 pub const KEY_SHIFT: isize = 2;
 pub const KEY_ALT: isize = 4;
@@ -99,12 +109,45 @@ struct PreviewJob {
     image_box: (f32, f32),
 }
 
+/// Render one page of the current PDF preview.
+struct PageJob {
+    /// `Backend::pages_latest` when asked; older jobs are dropped.
+    generation: u64,
+    seq: u64,
+    path: String,
+    page: usize,
+    width: u32,
+    height: u32,
+    terms: Vec<String>,
+}
+
+/// A rendered PDF page.
+struct PageReply {
+    seq: u64,
+    page: usize,
+    result: Result<(imaging::Pixels, Vec<D2D_RECT_F>), String>,
+}
+
+/// A rendered page of the current PDF preview, with its bitmap for the
+/// window's render target once drawn (the pixels stay for other targets:
+/// `WM_PRINTCLIENT`, magnifiers).
+struct CachedPage {
+    page: usize,
+    pixels: imaging::Pixels,
+    marks: Vec<D2D_RECT_F>,
+    bitmap: Option<(usize, ID2D1Bitmap)>,
+}
+
 struct Backend {
     shared: Arc<Shared>,
     latest: AtomicU64,
     reply: Mutex<Option<SearchReply>>,
     preview_latest: AtomicU64,
     preview: Mutex<Option<(u64, PreviewState)>>,
+    /// Bumped whenever the rendered pages are forgotten (new preview,
+    /// preview closed, window hidden): queued page jobs are then skipped.
+    pages_latest: AtomicU64,
+    pages: Mutex<Vec<PageReply>>,
 }
 
 fn search_worker(b: Arc<Backend>, rx: Receiver<SearchJob>, hwnd: isize) {
@@ -160,13 +203,62 @@ fn preview_worker(b: Arc<Backend>, rx: Receiver<PreviewJob>, hwnd: isize) {
     }
 }
 
+fn page_worker(b: Arc<Backend>, rx: Receiver<PageJob>, hwnd: isize) {
+    while let Ok(job) = rx.recv() {
+        if job.seq != b.preview_latest.load(Ordering::SeqCst) || job.generation != b.pages_latest.load(Ordering::SeqCst) {
+            continue; // a page of a preview that is gone
+        }
+        let Some(opts) = b.shared.engine().and_then(|e| gy_runtime::pdf_options(&e.paths)) else { continue };
+        let terms = job.terms.clone();
+        let find = move |text: &str| model::find_terms(text, &terms, model::PREVIEW_MAX_HIGHLIGHTS);
+        let result = gy_extract::render_view(std::path::Path::new(&job.path), &opts, job.page as u32, job.width, job.height, &find)
+            .map(|v| {
+                let marks = v.marks.iter().map(|m| render::rect(m[0], m[1], m[2], m[3])).collect();
+                (imaging::Pixels { width: v.width, height: v.height, data: v.bgra }, marks)
+            })
+            .map_err(|e| e.to_string());
+        if let Err(e) = &result {
+            log(&format!("PDF page {} of {}: {e}", job.page + 1, job.path));
+        }
+        b.pages.lock().unwrap().push(PageReply { seq: job.seq, page: job.page, result });
+        post(hwnd_of(hwnd), WM_SW_PAGE, job.seq as usize, 0);
+    }
+}
+
+/// The page layout of a PDF result (`None` when it is no PDF, PDFium is
+/// not installed yet or the file cannot be opened: the text is shown).
+fn pdf_layout(engine: Option<&Arc<Engine>>, hit: &Hit, query: &str, width: f32, scale: f32) -> Option<render::PdfLayout> {
+    if hit.is_folder() || !hit.extension().eq_ignore_ascii_case("pdf") {
+        return None;
+    }
+    let opts = gy_runtime::pdf_options(&engine?.paths)?;
+    let terms = model::query_terms(query);
+    let hit_test = |text: &str| !model::find_terms(text, &terms, 1).is_empty();
+    let outline = gy_extract::pdf_outline(std::path::Path::new(&hit.path), &opts, if terms.is_empty() { 0 } else { PDF_SCAN_PAGES }, &hit_test)
+        .map_err(|e| log(&format!("PDF preview of {}: {e}", hit.path)))
+        .ok()?;
+    if outline.pages.is_empty() {
+        return None;
+    }
+    Some(render::PdfLayout::new(hit.path.clone(), &outline.pages, width, scale, outline.first_hit.map(|p| p as usize), terms))
+}
+
 /// Fetch, cut, highlight and lay out the preview of `hit`, and decode it
-/// when it is an image (worker side; also used by `--screenshot`).
+/// when it is an image or lay its pages out when it is a PDF (worker side;
+/// also used by `--screenshot`).
 pub fn load_preview(engine: Option<&Arc<Engine>>, hit: &Hit, query: &str, width: f32, scale: f32, dw: &IDWriteFactory, image_box: (f32, f32)) -> PreviewState {
     let doc = engine.and_then(|e| e.get_doc(&hit.connector_id, &hit.doc_id, None, None, None).ok());
     let indexed = doc.as_ref().and_then(|d| d["content"].as_str()).is_some_and(|c| !c.trim().is_empty());
     let file_text = if indexed || hit.is_folder() { None } else { model::fallback_text(&hit.path) };
     let mut data = model::preview_data(hit, doc.as_ref(), file_text, query, gy_host::local_offset_secs(model::now_unix()));
+    let pdf = pdf_layout(engine, hit, query, width, scale);
+    if let Some(pdf) = &pdf {
+        // The pages replace the text: no text layout is built.
+        data.text.clear();
+        data.highlights.clear();
+        let n = pdf.pages.len();
+        data.meta = format!("{} · {}", data.meta, if n == 1 { t(S::OnePage).to_string() } else { tf(S::Pages, &[&n]) });
+    }
     let image = (!hit.is_folder() && model::is_image_ext(&hit.extension())).then(|| imaging::decode_scaled(&hit.path, image_box.0, image_box.1));
     match &image {
         Some(Ok(d)) => {
@@ -182,6 +274,10 @@ pub fn load_preview(engine: Option<&Arc<Engine>>, hit: &Hit, query: &str, width:
     match render::build_preview(dw, scale, width, &data) {
         Ok(mut d) => {
             d.image = image.and_then(Result::ok).map(|d| d.pixels);
+            if let Some(pdf) = pdf {
+                d.height = pdf.height();
+                d.pdf = Some(pdf);
+            }
             PreviewState::Ready(Box::new(d))
         }
         Err(e) => PreviewState::Error(tf(S::CannotShow, &[&e])),
@@ -259,6 +355,7 @@ pub struct SearchWin {
     backend: Arc<Backend>,
     search_tx: Sender<SearchJob>,
     preview_tx: Sender<PreviewJob>,
+    page_tx: Sender<PageJob>,
     /// Created on demand and dropped with the render target: the factory
     /// keeps the rendering device (and its memory) alive.
     factory: Option<ID2D1Factory>,
@@ -291,6 +388,10 @@ pub struct SearchWin {
     preview_key: Option<(String, String)>,
     /// The bitmap of the current preview's image: `(render target, preview seq, bitmap)`.
     image_bmp: Option<(usize, u64, ID2D1Bitmap)>,
+    /// Rendered pages of the current PDF preview near the view.
+    pdf_pages: Vec<CachedPage>,
+    /// Pages of the current PDF preview asked of the page worker.
+    pdf_requested: Vec<usize>,
     sys: Sys,
     /// Row, x and y of a left-button press that may become a drag.
     drag_from: Option<(usize, f32, f32)>,
@@ -599,6 +700,7 @@ impl SearchWin {
         self.preview = PreviewState::Loading;
         self.preview_key = Some(key);
         self.image_bmp = None;
+        self.clear_pdf();
         let g = self.geo();
         let job = PreviewJob { seq: self.preview_seq, hit, query: self.query.clone(), width: g.preview_text_width(), scale: self.scale, image_box: g.preview_image_box() };
         let _ = self.preview_tx.send(job);
@@ -625,6 +727,7 @@ impl SearchWin {
             self.preview = PreviewState::Empty;
             self.preview_key = None;
             self.image_bmp = None;
+            self.clear_pdf();
             self.close_system_preview();
         }
         self.scroll = self.geo().ensure_visible(&self.hits, self.selected, self.scroll);
@@ -685,7 +788,103 @@ impl SearchWin {
     fn release_target(&mut self) {
         self.target = None;
         self.image_bmp = None;
+        for p in &mut self.pdf_pages {
+            p.bitmap = None;
+        }
         self.icons.release();
+    }
+
+    /// Forget the rendered pages of a PDF preview (and drop the queued
+    /// page jobs).
+    fn clear_pdf(&mut self) {
+        self.pdf_pages = Vec::new();
+        self.pdf_requested.clear();
+        self.backend.pages_latest.fetch_add(1, Ordering::SeqCst);
+        self.backend.pages.lock().unwrap().clear();
+    }
+
+    /// Bitmaps of the rendered PDF pages for `rt`: made once per page for
+    /// the window's own target (`cache`), every time for others.
+    fn pdf_bitmaps_for(&mut self, rt: &ID2D1RenderTarget, cache: bool) -> Vec<(usize, ID2D1Bitmap)> {
+        if !self.preview_open || self.preview.doc().is_none_or(|d| d.pdf.is_none()) {
+            return Vec::new();
+        }
+        let id = rt.as_raw() as usize;
+        let mut out = Vec::new();
+        for p in &mut self.pdf_pages {
+            if let Some((tid, b)) = &p.bitmap
+                && cache
+                && *tid == id
+            {
+                out.push((p.page, b.clone()));
+                continue;
+            }
+            match render::image_bitmap(rt, &p.pixels) {
+                Ok(b) => {
+                    if cache {
+                        p.bitmap = Some((id, b.clone()));
+                    }
+                    out.push((p.page, b));
+                }
+                Err(e) => log(&format!("page bitmap: {e}")),
+            }
+        }
+        out
+    }
+
+    /// Ask for the PDF pages in view (and the next one) that are not
+    /// rendered yet; drop rendered pages far from the view.
+    fn request_pdf_pages(&mut self) {
+        let Some(pdf) = self.preview.doc().and_then(|d| d.pdf.as_ref()) else { return };
+        if !self.preview_open || !matches!(self.sys, Sys::Off) {
+            return;
+        }
+        let vis = self.map.pdf_visible.clone();
+        if vis.is_empty() {
+            return;
+        }
+        let want = vis.start..(vis.end + 1).min(pdf.pages.len());
+        let keep = vis.start.saturating_sub(PDF_KEEP)..vis.end + PDF_KEEP;
+        self.pdf_pages.retain(|p| keep.contains(&p.page));
+        self.pdf_requested.retain(|p| keep.contains(p));
+        let jobs: Vec<PageJob> = want
+            .filter(|i| !self.pdf_requested.contains(i))
+            .map(|i| {
+                let (_, _, w, h) = pdf.pages[i];
+                PageJob {
+                    generation: self.backend.pages_latest.load(Ordering::SeqCst),
+                    seq: self.preview_seq,
+                    path: pdf.path.clone(),
+                    page: i,
+                    width: w as u32,
+                    height: h as u32,
+                    terms: pdf.terms.clone(),
+                }
+            })
+            .collect();
+        for job in jobs {
+            self.pdf_requested.push(job.page);
+            let _ = self.page_tx.send(job);
+        }
+    }
+
+    /// Take rendered pages from the page worker.
+    fn take_pages(&mut self) {
+        let replies = std::mem::take(&mut *self.backend.pages.lock().unwrap());
+        let mut changed = false;
+        for r in replies {
+            if r.seq != self.preview_seq || !self.pdf_requested.contains(&r.page) {
+                continue;
+            }
+            if let Ok((pixels, marks)) = r.result {
+                self.pdf_pages.retain(|p| p.page != r.page);
+                self.pdf_pages.push(CachedPage { page: r.page, pixels, marks, bitmap: None });
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate();
+        }
     }
 
     /// The bitmap of the preview's image for `rt`: made once per preview
@@ -842,6 +1041,7 @@ impl SearchWin {
                 self.release_target(); // device lost: recreate next time
             }
         }
+        self.request_pdf_pages();
         // SAFETY: paired with BeginPaint.
         unsafe {
             let _ = EndPaint(self.hwnd, &ps);
@@ -912,6 +1112,14 @@ impl SearchWin {
             let now = model::now_unix();
             let geo = self.geo();
             let image = self.image_for(rt, cache);
+            let bitmaps = self.pdf_bitmaps_for(rt, cache);
+            let pdf_pages: Vec<render::PdfPageBitmap<'_>> = bitmaps
+                .iter()
+                .filter_map(|(page, bitmap)| {
+                    let marks = &self.pdf_pages.iter().find(|p| p.page == *page)?.marks;
+                    Some(render::PdfPageBitmap { page: *page, bitmap, marks })
+                })
+                .collect();
             let frame = Frame {
                 palette: self.palette,
                 geo,
@@ -929,6 +1137,7 @@ impl SearchWin {
                 hints: t(S::Hints),
                 preview: self.preview_open.then_some((&self.preview, self.preview_scroll)),
                 image: image.as_ref(),
+                pdf_pages: &pdf_pages,
                 sys: self.sys.view(),
                 now,
                 offset_secs: gy_host::local_offset_secs(now),
@@ -1036,6 +1245,7 @@ impl SearchWin {
             self.preview = PreviewState::Empty;
             self.preview_key = None;
         }
+        self.clear_pdf();
     }
 
     /// Screen point below the selected row (for the keyboard context menu).
@@ -1379,6 +1589,8 @@ pub fn create(shared: Arc<Shared>) -> windows::core::Result<()> {
         reply: Mutex::new(None),
         preview_latest: AtomicU64::new(0),
         preview: Mutex::new(None),
+        pages_latest: AtomicU64::new(0),
+        pages: Mutex::new(Vec::new()),
     });
     let (search_tx, rx) = channel();
     {
@@ -1392,6 +1604,12 @@ pub fn create(shared: Arc<Shared>) -> windows::core::Result<()> {
         let h = hwnd.0 as isize;
         std::thread::Builder::new().name("gy-ui-preview".into()).spawn(move || preview_worker(b, rx, h)).expect("spawn preview worker");
     }
+    let (page_tx, rx) = channel();
+    {
+        let b = backend.clone();
+        let h = hwnd.0 as isize;
+        std::thread::Builder::new().name("gy-ui-pages".into()).spawn(move || page_worker(b, rx, h)).expect("spawn page worker");
+    }
     let mut sw = SearchWin {
         hwnd,
         edit,
@@ -1399,6 +1617,7 @@ pub fn create(shared: Arc<Shared>) -> windows::core::Result<()> {
         backend,
         search_tx,
         preview_tx,
+        page_tx,
         factory: None,
         target: None,
         fonts: Fonts::new(1.0)?,
@@ -1427,6 +1646,8 @@ pub fn create(shared: Arc<Shared>) -> windows::core::Result<()> {
         preview_scroll: 0.0,
         preview_key: None,
         image_bmp: None,
+        pdf_pages: Vec::new(),
+        pdf_requested: Vec::new(),
         sys: Sys::Off,
         drag_from: None,
         map: HitMap::default(),
@@ -1555,6 +1776,13 @@ pub struct Snapshot {
     pub preview_image: Option<(u32, u32)>,
     /// Where the last frame drew the preview's image.
     pub image_rect: Option<(f32, f32, f32, f32)>,
+    /// A PDF preview: its page count and the first page with a query term.
+    pub pdf: Option<(usize, Option<usize>)>,
+    /// Rendered PDF pages kept, with their highlight counts.
+    pub pdf_rendered: Vec<(usize, usize)>,
+    /// PDF pages in view in the last frame.
+    pub pdf_visible: Vec<usize>,
+    pub preview_scroll: f32,
     /// `off`, `loading`, `active` or `note: <reason>`.
     pub system_preview: String,
     /// Row index with its rectangle and its title's (last frame).
@@ -1563,6 +1791,14 @@ pub struct Snapshot {
     pub chips: Vec<String>,
     pub count: String,
     pub cue: String,
+}
+
+/// Scroll the preview by `dy` pixels, clamped to its range (self-test).
+pub fn scroll_preview(dy: f32) {
+    with(|s| {
+        s.preview_scroll = (s.preview_scroll + dy).clamp(0.0, s.map.preview_max_scroll);
+        s.invalidate();
+    });
 }
 
 pub fn snapshot() -> Option<Snapshot> {
@@ -1586,6 +1822,10 @@ pub fn snapshot() -> Option<Snapshot> {
         filters: s.filters.clone(),
         preview_image: s.preview.doc().and_then(|d| d.image.as_ref()).map(|p| (p.width, p.height)),
         image_rect: s.map.image.map(|r| (r.left, r.top, r.right, r.bottom)),
+        pdf: s.preview.doc().and_then(|d| d.pdf.as_ref()).map(|p| (p.pages.len(), p.first_hit)),
+        pdf_rendered: s.pdf_pages.iter().map(|p| (p.page, p.marks.len())).collect(),
+        pdf_visible: s.map.pdf_visible.clone().collect(),
+        preview_scroll: s.preview_scroll,
         system_preview: match &s.sys {
             Sys::Off => "off".into(),
             Sys::Loading(_) => "loading".into(),
@@ -1818,6 +2058,9 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         }
         WM_SW_PREVIEW => {
             with(|s| s.take_preview(wparam.0 as u64));
+        }
+        WM_SW_PAGE => {
+            with(|s| s.take_pages());
         }
         WM_SW_STATUS => {
             with(|s| s.invalidate());

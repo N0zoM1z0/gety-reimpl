@@ -589,6 +589,62 @@ fn vk_of(p: &str) -> Option<u32> {
     })
 }
 
+// ---------------------------------------------------------------- PDF pages
+
+/// A PDF preview: where its pages sit in the scrolling body. Pages are
+/// rendered on demand ([`PdfPageBitmap`]) for the ones in view.
+#[derive(Clone, Debug)]
+pub struct PdfLayout {
+    pub path: String,
+    /// `(left, top, width, height)` of every page in body pixels.
+    pub pages: Vec<(f32, f32, f32, f32)>,
+    /// The first page (0-based) holding a query term, scrolled to first.
+    pub first_hit: Option<usize>,
+    /// The highlighted terms.
+    pub terms: Vec<String>,
+}
+
+/// Gap between PDF pages and around them.
+pub const PDF_GAP: f32 = 8.0;
+/// Tallest page bitmap (pixels); taller pages are drawn narrower.
+pub const PDF_MAX_SIDE: f32 = 8192.0;
+
+impl PdfLayout {
+    /// Lay pages of `sizes` points out `width` pixels wide (narrower if a
+    /// page would exceed [`PDF_MAX_SIDE`]), `s` the UI scale.
+    pub fn new(path: String, sizes: &[(f32, f32)], width: f32, s: f32, first_hit: Option<usize>, terms: Vec<String>) -> PdfLayout {
+        let gap = (PDF_GAP * s).round();
+        let mut top = gap;
+        let pages = sizes
+            .iter()
+            .map(|&(pw, ph)| {
+                let mut w = width.floor().max(1.0);
+                let mut h = (w * ph / pw.max(1.0)).round().max(1.0);
+                if h > PDF_MAX_SIDE {
+                    w = (w * PDF_MAX_SIDE / h).floor().max(1.0);
+                    h = PDF_MAX_SIDE;
+                }
+                let r = (((width - w) / 2.0).max(0.0).round(), top, w, h);
+                top += h + gap;
+                r
+            })
+            .collect();
+        PdfLayout { path, pages, first_hit, terms }
+    }
+
+    /// Height of the laid-out pages, gaps included.
+    pub fn height(&self) -> f32 {
+        self.pages.last().map_or(0.0, |&(_, t, _, h)| t + h) + self.pages.first().map_or(0.0, |p| p.1)
+    }
+
+    /// Pages intersecting `top..bottom` (body coordinates).
+    pub fn visible(&self, top: f32, bottom: f32) -> std::ops::Range<usize> {
+        let first = self.pages.partition_point(|&(_, t, _, h)| t + h < top);
+        let end = self.pages.partition_point(|&(_, t, _, _)| t <= bottom);
+        first..end.max(first)
+    }
+}
+
 // ---------------------------------------------------------------- preview
 
 /// Terms of a query worth highlighting in a preview: words without
@@ -1024,4 +1080,24 @@ mod tests {
         let u: Vec<u16> = l.text.encode_utf16().collect();
         assert_eq!(String::from_utf16(&u[l.ranges[0].0 as usize..l.ranges[0].1 as usize]).unwrap(), "预算");
     }
+
+    #[test]
+    fn pdf_pages_layout_and_visibility() {
+        // Letter pages 600 px wide at scale 1: 776 px high, 8 px gaps.
+        let l = PdfLayout::new("a.pdf".into(), &[(612.0, 792.0); 3], 600.0, 1.0, Some(1), vec!["x".into()]);
+        assert_eq!(l.pages[0], (0.0, 8.0, 600.0, 776.0));
+        assert_eq!(l.pages[1], (0.0, 792.0, 600.0, 776.0));
+        assert_eq!(l.height(), 8.0 + 3.0 * 776.0 + 3.0 * 8.0);
+        assert_eq!(l.visible(0.0, 500.0), 0..1);
+        assert_eq!(l.visible(700.0, 900.0), 0..2);
+        assert_eq!(l.visible(1700.0, 5000.0), 2..3);
+        assert_eq!(l.visible(9000.0, 9500.0), 3..3);
+        // A very tall page is drawn narrower, centred; a landscape page keeps the width.
+        let t = PdfLayout::new("b.pdf".into(), &[(100.0, 10_000.0), (792.0, 612.0)], 600.0, 2.0, None, vec![]);
+        let (l0, top0, w0, h0) = t.pages[0];
+        assert_eq!((top0, h0), (16.0, PDF_MAX_SIDE));
+        assert!(w0 < 100.0 && (l0 - (600.0 - w0) / 2.0).abs() <= 0.5);
+        assert_eq!(t.pages[1], (0.0, 16.0 + PDF_MAX_SIDE + 16.0, 600.0, 464.0));
+    }
+
 }

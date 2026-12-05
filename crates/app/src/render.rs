@@ -381,6 +381,18 @@ pub struct PreviewDoc {
     pub excerpt: String,
     /// A decoded image (image documents), at display size.
     pub image: Option<Pixels>,
+    /// A PDF shown as its pages instead of its text.
+    pub pdf: Option<PdfLayout>,
+}
+
+pub use crate::model::{PDF_GAP, PdfLayout};
+
+/// A rendered PDF page ready to draw: its bitmap for the target being
+/// drawn and its highlight rectangles in page pixels.
+pub struct PdfPageBitmap<'a> {
+    pub page: usize,
+    pub bitmap: &'a ID2D1Bitmap,
+    pub marks: &'a [D2D_RECT_F],
 }
 
 impl PreviewDoc {
@@ -410,6 +422,7 @@ pub fn build_preview(dw: &IDWriteFactory, scale: f32, width: f32, data: &Preview
         text_len: data.text.len(),
         excerpt: data.text.chars().take(200).collect(),
         image: None,
+        pdf: None,
     };
     if data.text.is_empty() {
         return Ok(doc);
@@ -523,6 +536,9 @@ pub struct Frame<'a> {
     pub preview: Option<(&'a PreviewState, f32)>,
     /// The bitmap of the preview's image, made for the target being drawn.
     pub image: Option<&'a ID2D1Bitmap>,
+    /// Rendered pages of a PDF preview (any subset; the rest are drawn as
+    /// blank pages).
+    pub pdf_pages: &'a [PdfPageBitmap<'a>],
     pub sys: SysView<'a>,
     pub now: i64,
     pub offset_secs: i32,
@@ -547,6 +563,8 @@ pub struct HitMap {
     pub list: D2D_RECT_F,
     pub preview: Option<D2D_RECT_F>,
     pub preview_max_scroll: f32,
+    /// PDF pages (0-based) in view in the last frame.
+    pub pdf_visible: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -577,6 +595,8 @@ const GLYPH_PREVIEW: &str = "\u{E8A1}";
 const GLYPH_SETTINGS: &str = "\u{E713}";
 const GLYPH_FOLDER: &str = "\u{E8B7}";
 const GLYPH_PAGE: &str = "\u{E7C3}";
+/// Highlight colour over PDF pages (drawn at 42 % opacity).
+const PAGE_MARK: u32 = 0xFFC400;
 
 struct Ink {
     text: ID2D1SolidColorBrush,
@@ -595,6 +615,9 @@ struct Ink {
     notice_text: ID2D1SolidColorBrush,
     panel: ID2D1SolidColorBrush,
     button_bg: ID2D1SolidColorBrush,
+    /// Highlights over rendered PDF pages: translucent, the same on both
+    /// themes (pages are white).
+    page_mark: ID2D1SolidColorBrush,
 }
 
 impl Ink {
@@ -616,6 +639,12 @@ impl Ink {
             notice_text: brush(rt, p.notice_text)?,
             panel: brush(rt, p.panel)?,
             button_bg: brush(rt, p.button_bg)?,
+            page_mark: {
+                let b = brush(rt, PAGE_MARK)?;
+                // SAFETY: plain brush property.
+                unsafe { b.SetOpacity(0.42) };
+                b
+            },
         })
     }
 }
@@ -927,10 +956,15 @@ fn draw_preview(p: &Painter<'_>, f: &Frame<'_>, pr: D2D_RECT_F, state: &PreviewS
     }
     let Some(body) = g.preview_body(note.is_some(), doc.image_h(s)) else { return Ok(()) };
     map.body = Some(body);
-    let Some(layout) = &doc.layout else { return Ok(()) };
     let bh = body.bottom - body.top;
     map.preview_max_scroll = (doc.height - bh).max(0.0);
     let scroll = scroll.clamp(0.0, map.preview_max_scroll);
+    if let Some(pdf) = &doc.pdf {
+        draw_pdf(p, f, body, pdf, scroll, map);
+        draw_scrollbar(p, pr, body, doc.height, scroll, map.preview_max_scroll, s);
+        return Ok(());
+    }
+    let Some(layout) = &doc.layout else { return Ok(()) };
     // SAFETY: clip and transform set and restored around the body,
     // between BeginDraw/EndDraw.
     unsafe {
@@ -946,21 +980,59 @@ fn draw_preview(p: &Painter<'_>, f: &Frame<'_>, pr: D2D_RECT_F, state: &PreviewS
         p.rt.SetTransform(&old);
         p.rt.PopAxisAlignedClip();
     }
-    if map.preview_max_scroll > 0.0 {
-        let track = rect(pr.right - 8.0 * s, body.top, pr.right - 4.0 * s, body.bottom);
-        let th = track.bottom - track.top;
-        let thumb_h = (th * bh / doc.height).max(24.0 * s);
-        let ty = track.top + (th - thumb_h) * (scroll / map.preview_max_scroll);
-        p.round(rect(track.left, ty, track.right, ty + thumb_h), 2.0 * s, &ink.border);
-    }
+    draw_scrollbar(p, pr, body, doc.height, scroll, map.preview_max_scroll, s);
     Ok(())
 }
 
-/// Where to scroll a fresh preview: its focus line a quarter down the body.
+/// The preview body's scroll thumb (nothing when everything fits).
+fn draw_scrollbar(p: &Painter<'_>, pr: D2D_RECT_F, body: D2D_RECT_F, height: f32, scroll: f32, max: f32, s: f32) {
+    if max <= 0.0 {
+        return;
+    }
+    let bh = body.bottom - body.top;
+    let track = rect(pr.right - 8.0 * s, body.top, pr.right - 4.0 * s, body.bottom);
+    let th = track.bottom - track.top;
+    let thumb_h = (th * bh / height).max(24.0 * s);
+    let ty = track.top + (th - thumb_h) * (scroll / max);
+    p.round(rect(track.left, ty, track.right, ty + thumb_h), 2.0 * s, &p.ink.border);
+}
+
+/// PDF pages in view: rendered ones as bitmaps with their highlights,
+/// the others as blank pages until they arrive.
+fn draw_pdf(p: &Painter<'_>, f: &Frame<'_>, body: D2D_RECT_F, pdf: &PdfLayout, scroll: f32, map: &mut HitMap) {
+    let bh = body.bottom - body.top;
+    let visible = pdf.visible(scroll, scroll + bh);
+    // SAFETY: clip set and restored around the body, between BeginDraw/EndDraw.
+    unsafe { p.rt.PushAxisAlignedClip(&body, D2D1_ANTIALIAS_MODE_ALIASED) };
+    for i in visible.clone() {
+        let (l, t, w, h) = pdf.pages[i];
+        let r = rect(body.left + l, body.top + t - scroll, body.left + l + w, body.top + t - scroll + h);
+        p.fill(rect(r.left - 1.0, r.top - 1.0, r.right + 1.0, r.bottom + 1.0), &p.ink.border);
+        match f.pdf_pages.iter().find(|b| b.page == i) {
+            Some(b) => {
+                // SAFETY: drawing between BeginDraw/EndDraw; the bitmap is at page size.
+                unsafe { p.rt.DrawBitmap(b.bitmap, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+                for m in b.marks {
+                    p.fill(rect(r.left + m.left, r.top + m.top, r.left + m.right, r.top + m.bottom), &p.ink.page_mark);
+                }
+            }
+            None => p.fill(r, &p.ink.button_bg),
+        }
+    }
+    // SAFETY: pairs the push above.
+    unsafe { p.rt.PopAxisAlignedClip() };
+    map.pdf_visible = visible;
+}
+
+/// Where to scroll a fresh preview: its focus line a quarter down the
+/// body, or the top of a PDF's first page holding a query term.
 pub fn initial_scroll(geo: &Geo, doc: &PreviewDoc) -> f32 {
     let Some(body) = geo.preview_body(doc.note.is_some(), doc.image_h(geo.s)) else { return 0.0 };
     let bh = body.bottom - body.top;
     let max = (doc.height - bh).max(0.0);
+    if let Some(pdf) = &doc.pdf {
+        return pdf.first_hit.and_then(|i| pdf.pages.get(i)).map_or(0.0, |&(_, t, _, _)| (t - (PDF_GAP * geo.s).round()).clamp(0.0, max));
+    }
     let line = 20.0 * geo.s; // the body's uniform line spacing
     doc.focus_y.map_or(0.0, |y| ((y - bh / 4.0).clamp(0.0, max) / line).floor() * line)
 }

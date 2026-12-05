@@ -188,6 +188,14 @@ fn pdfium_location(paths: &Paths) -> (Option<PathBuf>, Option<PathBuf>) {
     (Some(lib), Some(dir))
 }
 
+/// Extraction options naming the PDFium this host uses, for PDF viewers;
+/// `None` while PDFium is not installed (the first PDF indexed fetches it).
+pub fn pdf_options(paths: &Paths) -> Option<gy_extract::Options> {
+    let lib = pdfium_location(paths).0?;
+    let lib = if lib.is_dir() { lib.join(pdfium_flat_name()) } else { lib };
+    lib.is_file().then(|| gy_extract::Options { pdfium: Some(lib), ..gy_extract::Options::default() })
+}
+
 /// A sentence encoder on `gy-infer`: runs the ONNX graph and mean-pools
 /// `last_hidden_state` unless the graph already outputs a pooled
 /// `sentence_embedding` (sentence-transformers exports).

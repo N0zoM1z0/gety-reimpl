@@ -221,6 +221,8 @@ strings! {
     NoTextNone => "No preview: There is no extracted text for this document.", "无法预览：此文档没有提取的文本。";
     ImageNoText => "No text has been recognised in this image yet.", "尚未识别出此图片中的文字。";
     ImageUndecodable => "Cannot decode this image: {0}", "无法解码此图片：{0}";
+    OnePage => "1 page", "1 页";
+    Pages => "{0} pages", "{0} 页";
     LongDocument => "Showing characters {0}–{1} of {2} (a long document).", "显示第 {0}–{1} 个字符，共 {2} 个（长文档）。";
     SysPreviewLoading => "Loading the system preview…", "正在加载系统预览…";
     SysPreviewNone => "No system preview is registered for .{0} files.", "没有为 .{0} 文件注册系统预览程序。";

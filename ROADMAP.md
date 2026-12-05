@@ -60,7 +60,7 @@ tool. Feature-level status lives in
 ## P5 — Desktop shell (Windows first)
 
 - [x] Native search window (Direct2D/DirectWrite), hotkey, tray, single instance, results with snippets (`gy-app`, binary `gety-reimpl`).
-- [ ] Previews: text/Markdown with highlights ✔, images (WIC) ✔, system preview handlers ✔ (`F3`, out of process), WebView2 PDF viewer on demand.
+- [x] Previews: text/Markdown with highlights ✔, images (WIC) ✔, system preview handlers ✔ (`F3`, out of process), PDF pages ✔ (rendered with PDFium on demand, terms highlighted on the page, opened on the first page with a hit; no WebView2).
 - [x] Settings ✔ (sources, switches, hotkey, language, data sharing, keys), scope wizard ✔ (first launch and tray), data directory move ✔ (`gy data move`), offline packages ✔ (`gy assets export/import`).
 - [x] Drag out (shell data object), English and Simplified Chinese UI (`general.language`).
 
@@ -112,8 +112,9 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
   `mcp-proxy.exe` against our server.
 - **Semantic parity** stops at float noise (document sets Jaccard 0.94);
   nothing further is expected without bit-matching ONNX Runtime.
-- **Previews**: a PDF viewer (the reference uses WebView2), multi-file
-  drag out; PDF layout blocks (page/text/image boxes) are not extracted.
+- **Previews**: multi-file drag out; PDF layout blocks (page/text/image
+  boxes) are not extracted; the PDF view has no zoom or page navigation
+  keys yet (the wheel scrolls).
 - **Other platforms**: no native desktop shell outside Windows (the host
   and its web UI run everywhere); `gy-infer` has no NEON kernels.
 - **Index size** against the reference database on the same corpus is not

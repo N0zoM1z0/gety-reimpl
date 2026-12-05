@@ -15,9 +15,12 @@
 //! `GY_APP_EXE` picks another executable, `GY_SELFTEST_CAPTURE=<png>` asks
 //! for captures of the live windows (search, settings, wizard, image
 //! preview, zh-CN) next to that path, `GY_KEEP_SELFTEST=1` keeps the
-//! temporary folder, `GY_SELFTEST_SKIP=wizard,preview,image,drag,system,language`
-//! leaves groups of checks out (to see what they cost in memory). From WSL,
-//! name them in `WSLENV`.
+//! temporary folder, `GY_SELFTEST_SKIP=wizard,preview,image,drag,system,pdf,language`
+//! leaves groups of checks out (to see what they cost in memory).
+//! `GY_PDFIUM=<pdfium.dll>` adds a PDF to the corpus and the PDF preview
+//! checks (without it they are skipped: the app would download PDFium).
+//! From WSL, name them in `WSLENV` (`GY_PDFIUM/p` converts the path), e.g.
+//! `GY_PDFIUM=$PWD/re-cache/pdfium-win/bin/pdfium.dll WSLENV=GY_PDFIUM/p`.
 
 #![cfg(windows)]
 

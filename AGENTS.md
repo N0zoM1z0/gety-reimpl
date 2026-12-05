@@ -58,6 +58,9 @@ for the status of every phase and the **Open work** list, and
   are pinned to stay within it: `image 0.25.9`, `encoding_rs 0.8.35`).
 - The reference install defaults to `D:\Installed Software\Gety`
   (`GETY_EXE` / `GETY_DIR` override it in the scripts).
+- `re-cache/pdfium` and `re-cache/pdfium-win` hold the pinned PDFium
+  builds (Linux for the `gy-extract` tests, Windows for the app
+  self-test), unpacked from the release in `crates/runtime/src/pdfium.rs`.
 - `re-cache/` (ignored) holds downloaded models, the Python venv for the
   tools (`re-cache/venv`: onnx, onnxruntime, tokenizers, numpy, pillow,
   opencv-python-headless, rapidocr) and RE material. It can be rebuilt:
@@ -81,7 +84,8 @@ cargo clippy --workspace --all-targets                         # must stay warni
 cargo test --workspace --exclude gy-infer                      # debug; model tests are release-only
 cargo test --release -p gy-infer -p gy-ocr                     # parity / OCR tests (need re-cache models)
 cargo clippy --target x86_64-pc-windows-gnu -p gy-app -p gy-cli
-cargo test --release --target x86_64-pc-windows-gnu -p gy-app --test hidden_selftest -- --nocapture
+GY_PDFIUM=$PWD/re-cache/pdfium-win/bin/pdfium.dll WSLENV=GY_PDFIUM/p \
+  cargo test --release --target x86_64-pc-windows-gnu -p gy-app --test hidden_selftest -- --nocapture
 
 ./scripts/ours-run.sh [--semantic] [--model-dir DIR]           # our answers on the oracle corpus
 python3 -I tools/oracle/compare.py build/oracle/ref.jsonl build/ours/ours.jsonl [--semantic] [--show]
@@ -92,7 +96,7 @@ python3 -I tools/oracle/compare.py build/oracle/ref.jsonl build/ours/ours.jsonl 
 
 Current baselines to keep: lexical comparison 41/41 sets, 26/41 order,
 41/41 strategies; title comparison 41/41; app self-test all checks
-passing with idle private bytes around 12–17 MB.
+passing (80 with `GY_PDFIUM`) with idle private bytes around 12–19 MB.
 
 ## Where things are
 

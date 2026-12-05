@@ -108,7 +108,55 @@ fn write_corpus(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::write(dir.join("Observatory memo.hwpx"), b"not a real HWPX document")?;
     let png = dir.join(IMAGE_NAME);
     imaging::write_png(&png.to_string_lossy(), &test_image()).map_err(std::io::Error::other)?;
+    // A PDF only when PDFium is provided: the host would download it otherwise.
+    if pdf_enabled() {
+        std::fs::write(dir.join(PDF_NAME), test_pdf())?;
+    }
     Ok(())
+}
+
+const PDF_NAME: &str = "Observatory review.pdf";
+
+/// PDF checks run when `GY_PDFIUM` names a PDFium build.
+fn pdf_enabled() -> bool {
+    std::env::var_os("GY_PDFIUM").is_some_and(|p| !p.is_empty())
+}
+
+/// Three letter pages of Helvetica text; "spectrograph" first appears on
+/// page 2.
+fn test_pdf() -> Vec<u8> {
+    let pages: [&[&str]; 3] = [
+        &["Observatory annual review", "Dome repairs and staffing."],
+        &["Instruments", "The new spectrograph arrives in May.", "Spectrograph calibration follows."],
+        &["Appendix", "Budget tables for the spectrograph."],
+    ];
+    let mut objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        format!("<< /Type /Pages /Kids [{}] /Count {} >>", (0..pages.len()).map(|i| format!("{} 0 R", 4 + 2 * i)).collect::<Vec<_>>().join(" "), pages.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+    ];
+    for (i, lines) in pages.iter().enumerate() {
+        objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>", 5 + 2 * i));
+        let mut content = String::from("BT /F1 20 Tf 72 700 Td 30 TL\n");
+        for l in *lines {
+            let _ = writeln!(content, "({l}) Tj T*");
+        }
+        content.push_str("ET\n");
+        objs.push(format!("<< /Length {} >>\nstream\n{content}endstream", content.len()));
+    }
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
 }
 
 const IMAGE_NAME: &str = "Nebula photo.png";
@@ -505,7 +553,7 @@ fn drive(paths: &Paths, args: &[String], r: &mut Report) -> Result<(), String> {
 }
 
 /// Whether `GY_SELFTEST_SKIP` (comma list: wizard, preview, image, drag,
-/// system, language) names a group of checks (for measuring their cost).
+/// system, pdf, language) names a group of checks (for measuring their cost).
 fn skipped(what: &str) -> bool {
     std::env::var("GY_SELFTEST_SKIP").is_ok_and(|v| v.split(',').any(|s| s.trim().eq_ignore_ascii_case(what)))
 }
@@ -617,13 +665,21 @@ fn preview_checks(sw: HWND, edit: HWND, r: &mut Report, corpus: &std::path::Path
     // An image result: decoded on the worker, drawn in the pane.
     let found = search("nebula", IMAGE_NAME);
     if !skipped("image") {
-        image_checks(sw, r, found, capture_to);
+        image_checks(sw, r, found, capture_to.clone());
     }
     if !skipped("drag") {
         drag_checks(sw, r, corpus);
     }
     if !skipped("system") {
         system_preview_checks(sw, r, &search);
+    }
+    if !skipped("pdf") {
+        if pdf_enabled() {
+            let found = search("spectrograph", PDF_NAME);
+            pdf_checks(sw, r, found, capture_to.as_ref().map(|p| p.replace("-image.png", "-pdf.png")));
+        } else {
+            r.info("PDF preview checks skipped (GY_PDFIUM not set)");
+        }
     }
     // Back to the state the following checks expect.
     let t = WStr::new("budget");
@@ -666,6 +722,39 @@ fn image_checks(sw: HWND, r: &mut Report, found: bool, capture_to: Option<String
         }
     }
     memory(r, "image preview shown");
+}
+
+/// A PDF result: its pages laid out, the view on the first page holding
+/// the query, that page rendered with highlights over the text.
+fn pdf_checks(sw: HWND, r: &mut Report, found: bool, capture_to: Option<String>) {
+    pump_until(WAIT, || snap().pdf.is_some());
+    let s = snap();
+    r.check("pdf preview: three pages laid out, the first hit on page 2", found && s.pdf == Some((3, Some(1))), format!("found {found}, {:?}", s.pdf));
+    pump_until(WAIT, || snap().pdf_rendered.iter().any(|&(p, m)| p == 1 && m > 0));
+    pump_for(Duration::from_millis(200));
+    // SAFETY: forcing the pending paint of our own window now.
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(sw);
+    }
+    let s = snap();
+    let page2 = s.pdf_rendered.iter().find(|p| p.0 == 1).map(|p| p.1);
+    r.check(
+        "pdf preview: scrolled to page 2, rendered with the term highlighted",
+        s.preview_scroll > 0.0 && s.pdf_visible.contains(&1) && page2.is_some_and(|m| m >= 2),
+        format!("scroll {}, visible {:?}, rendered {:?}", s.preview_scroll, s.pdf_visible, s.pdf_rendered),
+    );
+    if let Some(png) = &capture_to {
+        match imaging::capture_window(sw, png) {
+            Ok(()) => r.info(format!("captured the PDF preview to {png}")),
+            Err(e) => r.info(format!("PDF preview capture not available here: {e}")),
+        }
+    }
+    memory(r, "PDF preview shown");
+    // Scroll to the end: the last page is rendered, far pages are dropped.
+    searchwin::scroll_preview(f32::MAX);
+    pump_until(WAIT, || snap().pdf_rendered.iter().any(|p| p.0 == 2));
+    let s = snap();
+    r.check("pdf preview: pages render as they scroll into view", s.pdf_visible.contains(&2) && s.pdf_rendered.iter().any(|p| p.0 == 2), format!("visible {:?}, rendered {:?}", s.pdf_visible, s.pdf_rendered));
 }
 
 /// Drag out: a press on a row and a move beyond the drag threshold build

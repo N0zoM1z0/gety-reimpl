@@ -231,3 +231,41 @@ fn scanned_pages_are_found_and_rendered() {
     assert!(gy_extract::render_page(&path, &opts, 9, 72.0, 500).is_err());
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn pdf_viewer_outline_render_and_marks() {
+    let Some(opts) = opts() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gy-extract-pdfview-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("view.pdf");
+    std::fs::write(&path, sample()).unwrap();
+
+    let has = |w: &'static str| move |t: &str| t.to_lowercase().contains(w);
+    let o = gy_extract::pdf_outline(&path, &opts, 10, &has("third")).unwrap();
+    assert_eq!(o.pages, vec![(612.0, 792.0); 3]);
+    assert_eq!(o.first_hit, Some(2));
+    assert_eq!(gy_extract::pdf_outline(&path, &opts, 10, &has("absent")).unwrap().first_hit, None);
+    assert_eq!(gy_extract::pdf_outline(&path, &opts, 0, &has("hello")).unwrap().first_hit, None);
+
+    // "Third" on page 3, drawn at x = 72 pt, baseline 720 pt (of 792).
+    let find = |t: &str| t.find("Third").map(|i| vec![(i as u32, i as u32 + 5)]).unwrap_or_default();
+    let v = gy_extract::render_view(&path, &opts, 2, 306, 396, &find).unwrap();
+    assert_eq!((v.page, v.width, v.height, v.bgra.len()), (2, 306, 396, 306 * 396 * 4));
+    assert!(v.bgra.chunks_exact(4).all(|p| p[3] == 255));
+    assert_eq!(v.marks.len(), 1, "{:?}", v.marks);
+    let [l, t, r, b] = v.marks[0];
+    assert!((30.0..42.0).contains(&l) && r > l + 10.0 && r < 120.0, "{:?}", v.marks);
+    assert!((20.0..40.0).contains(&t) && b > t && b < 45.0, "{:?}", v.marks);
+    // Dark glyph pixels inside the mark, none in the empty lower half.
+    let dark = |x0: usize, y0: usize, x1: usize, y1: usize| {
+        (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| v.bgra[(y * 306 + x) * 4] < 128).count()
+    };
+    assert!(dark(l as usize, t as usize, r as usize, b as usize) > 10);
+    assert_eq!(dark(0, 200, 306, 396), 0);
+
+    assert!(gy_extract::render_view(&path, &opts, 3, 100, 100, &find).is_err());
+    assert!(gy_extract::render_view(&path, &opts, 0, 0, 100, &find).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -80,6 +80,14 @@ text; the header adds their pixel size. Formats without a WIC codec on
 the machine (AVIF, WebP need the Store extensions) say so. Only the
 selected image is kept in memory.
 
+PDFs are shown as their pages, rendered with PDFium (the build the host
+fetched for indexing; until it is present the extracted text is shown):
+pages stack in a scrolling column at the pane's width, the view opens on
+the first page that holds a query term (of the first 300), and the terms
+are highlighted on the page where they are printed. Only the pages in
+view and one on either side are rendered and kept; the header adds the
+page count.
+
 *System preview* (button in the pane, `F3`) shows the file with the
 preview handler Windows has registered for its type — the one Explorer's
 preview pane uses (Office documents, PDFs, fonts, …). The handler runs out
@@ -145,10 +153,11 @@ icon; file opens, Explorer, clipboard and drags are recorded, not
 performed — a drag's data object is built and read back) and reports
 each check, the show latency and the memory use. It covers the wizard
 (temporary folders as candidates), the language switch, image previews,
-drag out and the system preview (the "no handler" path on `.hwpx`; the
-`.txt` handler when the machine has one). `GY_SELFTEST_CAPTURE=<png>`
-also captures the wizard, the image preview and the zh-CN window next to
-it.
+drag out, the system preview (the "no handler" path on `.hwpx`; the
+`.txt` handler when the machine has one) and, when `GY_PDFIUM` names a
+PDFium build, the PDF preview (`GY_PDFIUM=$PWD/re-cache/pdfium-win/bin/pdfium.dll
+WSLENV=GY_PDFIUM/p` from WSL). `GY_SELFTEST_CAPTURE=<png>` also captures
+the wizard, the image and PDF previews and the zh-CN window next to it.
 
 ## Host and command line
 
