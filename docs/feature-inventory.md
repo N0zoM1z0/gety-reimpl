@@ -7,35 +7,35 @@ unlimited here.
 
 | Area | Feature | Phase | Status | Verified by |
 | --- | --- | --- | --- | --- |
-| **Sources** | Folder connectors: walk, change watching, update strategy (automatic / scheduled) | P1 | walk, sync and watchers done; scheduling in P4 | `gy-fs` tests |
+| **Sources** | Folder connectors: walk, change watching, update strategy (automatic / scheduled) | P1 | walk, sync, watchers and start-up reconciliation done; a scheduled (non-watching) update strategy for folders not yet | `gy-fs` tests, `gy-host` tests |
 | | NTFS volume connectors: MFT enumeration, USN journal, elevated helper | P1 | ported (documents + folders only, change events) | `gy-ntfs` tests, mkntfs image |
 | | Filters: hidden/system/temp, file-name and path globs, excluded extensions and groups, excluded folders | P1 | done (built-ins measured) | probe corpus 170/170 |
-| | File-type policies (built-in registry, enabled/ocr/semantic per type) | P1 | registry + policies done; reconcile in P4 | `filetype` tests |
+| | File-type policies (built-in registry, enabled/ocr/semantic per type) | P1 | done; changing a policy reconciles the sources and the deep queue | `filetype` tests, `gy-host` tests |
 | | Custom connectors (Deno runtime, wire protocol 0.2.0, permission sandbox, GitHub/npm install, updates) | P6 | done: pinned Deno 2.8.1 downloaded on demand, own runner/SDK, sandbox flags, local/GitHub/npm installs, outdated/update with resyncs, scheduler; published `@gety-connectors/*` packages run unchanged | `gy-connect` tests (sample connector, fake GitHub/npm) |
 | | First-launch scope wizard | P5 | not started | — |
-| **Extraction** | Plain text with encoding detection, Markdown, HTML → Markdown | P2 | not started | — |
-| | DOCX, PPTX, XLSX (cell anchors), ODF | P2 | not started | — |
-| | PDF text with pages and layout blocks | P2 | not started | — |
-| | HWP | P6 | not started | — |
+| **Extraction** | Plain text with encoding detection, Markdown, HTML → Markdown | P2 | done | `gy-extract` tests |
+| | DOCX, PPTX, XLSX (cell anchors), ODF; also legacy DOC/PPT/XLS, EPUB, RTF | P2 | done | `gy-extract` tests |
+| | PDF text with pages and layout blocks | P2 | text and pages through PDFium (pinned build fetched on first use); layout blocks not yet | `gy-extract` PDF tests (with PDFium) |
+| | HWP (HWP 5 binary, HWPX) | P6 | done (encrypted/distribution documents reported as such) | `gy-extract` tests |
 | | OCR of images and scanned pages (cross-platform model; platform OCR optional) | P6 | not started | — |
-| | Re-extraction of a document or folder (`doc reindex`) | P4 | not started | — |
+| | Re-extraction of a document or folder (`doc reindex`, `connector rebuild`) | P4 | done | `gy-host` tests |
 | **Search** | Title matching: case/diacritic folding, prefixes, all-terms rule, pinyin | P1 | done | oracle 41/41 (`compare_title.py`) |
-| | Full-text: OR semantics, prefix terms, CJK, identifier splitting, ranking | P2 | not started | oracle (content strategy) |
-| | Snippets (≤ 2) with UTF-16 highlight ranges | P2 | not started | oracle |
-| | Semantic search: chunking, embeddings, vector index | P3 | not started | oracle (semantic strategy), embedding cosine vs reference model |
-| | Weighted reciprocal-rank fusion (2.0 / 1.0 / 0.7), `matched_strategies` | P2–P3 | specified | `docs/reverse-engineering/04-search.md` (72/72 lists) |
-| | Filters: connector, extension, match scope, update time, folder; sort by update time; pagination | P2 | not started | oracle |
-| | Workspaces (saved filter sets), pinned folder filters | P4 | not started | — |
-| | Facets (connector, extension, time) | P4 | not started | — |
-| **Interfaces** | `gety` CLI (search, doc, connector, status, index, config, workspace, api/mcp keys) | P4 | not started | CLI JSON diff |
-| | REST API `/api/v1` with API keys, LAN access option | P4 | not started | — |
-| | MCP server (Search, GetDoc, ListConnectors, ListWorkspaces) + stdio bridge | P4 | not started | — |
+| | Full-text: OR semantics, prefix terms, CJK, identifier splitting, ranking (BM25 + proximity) | P2 | done | oracle: same documents 41/41, same order 26/41 (`compare.py`), BM25 probe 11/13 |
+| | Snippets (≤ 2) with UTF-16 highlight ranges | P2 | done | oracle: highlighted words agree for 34/41 queries |
+| | Semantic search: chunking, embeddings, vector index | P3 | done; default model multilingual-e5-small, or the reference's installed model read in place | with the reference model: chunk vectors cosine 0.9976 median vs the reference's, semantic sets Jaccard 0.94, semantic top-10 overlap 96 % |
+| | Weighted reciprocal-rank fusion (2.0 / 1.0 / 0.7), `matched_strategies` | P2–P3 | done | 72/72 lists; strategies 41/41 lexical, 34/41 semantic |
+| | Filters: connector, extension, match scope, update time, folder; sort by update time; pagination | P2 | done | oracle (`--match-scope` runs), `gy-host` tests |
+| | Workspaces (saved filter sets), pinned folder filters | P4 | done | `gy-host` tests |
+| | Facets (connector, extension, time) | P4 | done (`facets: true` on a search) | `gy-host` tests |
+| **Interfaces** | `gety` CLI (search, doc, connector, status, index, config, workspace, api/mcp keys) | P4 | done (`gy`, same commands and JSON) | oracle comparison reads both outputs the same way |
+| | REST API `/api/v1` with API keys, LAN access option | P4 | done | `gy-host` tests |
+| | MCP server (Search, GetDoc, ListConnectors, ListWorkspaces) + stdio bridge | P4 | done (streamable HTTP, `gy mcp-proxy`) | `gy-host` tests |
 | | Writing MCP client configurations (Claude Desktop, Cursor, VS Code, …) | P5 | done for Claude Desktop, Cursor, VS Code (in-place, atomic, user entries kept) | `gy-app` integrations tests, app self-test |
-| | Data-sharing confirmation for API/MCP access | P4 | not started | — |
+| | Data-sharing confirmation for API/MCP access | P4 | setting stored; the confirmation prompt not yet | — |
 | | Unlimited GUI, CLI and MCP searches *(free; limited in the reference)* | P4 | by design | — |
-| **Indexing control** | Pause (for a period / until resumed), resume, boost, battery saver, thread priority | P4 | not started | — |
-| | Status: files, pending extraction, deep extraction, semantic progress, errors | P4 | not started | — |
-| | Rebuild a connector, offline asset packages, moving the data directory | P5 | not started | — |
+| **Indexing control** | Pause (for a period / until resumed), resume, boost, battery saver, thread priority | P4 | done (pause persists across restarts; OCR runs at background priority) | `gy-host` tests |
+| | Status: files, pending extraction, deep extraction, semantic progress, errors | P4 | done | `gy-host` tests |
+| | Rebuild a connector, offline asset packages, moving the data directory | P5 | rebuild done; offline packages and moving the data directory not yet | `gy-host` tests |
 | **Desktop** | Global hotkey, tray, single instance, search window, result list | P5 | done (filters, snippets, strategy badges, paging) | `--screenshot`, app self-test on a private desktop |
 | | Document preview with highlights (text, Markdown, PDF, Office, spreadsheets, images) | P5 | extracted text with highlights for every type with text; images and system preview handlers not yet | app self-test |
 | | Open, reveal, copy file, drag out, system preview | P5 | open, reveal, copy path, copy file, Explorer context menu; drag out and system preview not yet | app self-test (recorded effects) |

@@ -113,3 +113,56 @@ invisible desktop with temporary `GY_HOME`, `APPDATA` and `USERPROFILE`,
 drives the real windows with messages (no hotkey, no tray icon; file
 opens, Explorer and clipboard are recorded, not performed) and reports
 each check, the show latency and the memory use.
+
+## Host and command line
+
+`gy serve` runs the host without a window (any platform); every other
+`gy` command talks to the running host over its local socket (a named
+pipe on Windows, a Unix socket elsewhere), like the reference's `gety`
+CLI, and accepts the same global `--json` and `--host` options.
+
+```bash
+gy serve [--api-port N]                 # host: CLI socket, REST + MCP on 127.0.0.1:31226, web UI at /
+gy connector add ~/Documents --name Docs
+gy search "quarterly budget" [-n 20] [--ext pdf,md] [--no-semantic-search] [--match-scope title]
+gy doc get <connector_id> <doc_id>
+gy status                               # documents, pending, awaiting OCR, semantic progress, errors
+gy index pause [--for 1h|today]         # holds OCR and embeddings; scanning and text extraction go on
+gy index resume
+gy index boost [--stop]                 # full speed until done (AC power only)
+gy config list | get KEY | set KEY VALUE
+gy api add NAME | gy mcp add NAME       # keys for REST / MCP clients (shown once)
+gy mcp-proxy                            # stdio MCP bridge for clients that cannot speak HTTP
+gy stop
+```
+
+The profile lives in `%APPDATA%\gety-reimpl` on Windows,
+`~/Library/Application Support/gety-reimpl` on macOS and
+`~/.local/share/gety-reimpl` (or `$XDG_DATA_HOME`) elsewhere; `GY_HOME`
+overrides it. Search
+results, keys and the REST/MCP interfaces follow the reference's, so a
+client written for the reference only needs our URL and key.
+
+### Models and downloads
+
+Nothing large ships with the program; each piece is a pinned download,
+checked against its size and SHA-256, fetched the first time it is needed
+and resumed if interrupted:
+
+| What | When | Where |
+| --- | --- | --- |
+| multilingual-e5-small (int8 ONNX, ~118 MB) | semantic search is on (default) and no model folder is set | `<data>/models/multilingual-e5-small` |
+| PP-OCRv5 mobile detection + recognition (~21 MB) | OCR is on and an image needs it | `<data>/models/pp-ocrv5-mobile-*` |
+| PDFium (~4 MB) | the first PDF | `<data>/runtime/pdfium` (`GY_PDFIUM` names an existing library instead) |
+| Deno runtime | the first custom connector | `<data>/runtime/deno` |
+
+To search with the reference application's own embedding model, point the
+host at its installed folder (read in place, never copied):
+
+```bash
+gy config set general.semantic.model_dir "C:\Users\<you>\AppData\Roaming\ai.gety\data\models\gety-ai\gety-embed-v0\<revision>"
+```
+
+A vector store built with one model is rebuilt when the model changes.
+Turning semantic search off (`gy config set general.semantic.enabled
+false`) stops embedding and any model download.

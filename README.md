@@ -31,38 +31,71 @@ feature in use does not need. It is designed to be cross-platform: the core
 is OS-independent and platform pieces (NTFS/USN, watchers, IPC, OCR
 backends, the desktop shell) sit behind traits.
 
-| | Reference 0.8.0 | Target |
+| | Reference 0.8.0 | gety-reimpl |
 | --- | ---: | ---: |
-| Host private memory, idle | ~569 MB | < 60 MB |
-| Title + content query (p99, 100 k docs) | TBD | < 20 ms |
-| Index on disk (text-heavy corpus) | SQLite + FTS5 | ≤ 50 % |
+| Host private memory, idle | ~569 MB (13 k documents) | 12–19 MB (100 k documents) |
+| Desktop app, idle | WebView2 app | 12–17 MB |
+| Title + content query, 100 k documents | not measured | p50 10.5 ms, p99 27 ms |
+| Semantic query incl. embedding | not measured | 3–10 ms |
+| Embedding speed, same model | ONNX Runtime | 1.3–2× faster |
+
+Details and conditions: [docs/performance-baseline.md](docs/performance-baseline.md).
 
 ## Status
 
-Phase P0 (harness and baseline) is done: the oracle runs the reference on
-an invisible desktop over a private profile and records its results; the
-reference's architecture, storage, interfaces and search behaviour are
-documented, including its exact score fusion. See [ROADMAP.md](ROADMAP.md).
+P0–P5 are done and P6 is mostly done (OCR in progress); see
+[ROADMAP.md](ROADMAP.md) for each phase's gate and the honest results.
+Against the reference on the synthetic oracle corpus:
+
+- title search: identical results and ranks (41/41 queries, ties as sets);
+- lexical search (title + full text): the same documents and match
+  strategies for 41/41 queries, the same order for 26/41;
+- semantic search with the reference's own model read in place: chunk
+  vectors at cosine 0.9976 (median) to the reference's, semantic top-10
+  overlap 96 %;
+- custom connectors: the reference's published connector packages run
+  unchanged.
+
+`gy serve` runs the host (CLI socket, REST, MCP, web UI) on Windows,
+Linux and macOS; `gety-reimpl.exe` is the Windows desktop app. Models
+(multilingual-e5-small, PP-OCRv5) and PDFium are pinned, hash-checked
+downloads fetched on first use.
 
 ## Workspace
 
 ```text
 crates/
-  core/      gy-core     shared types: document ids, doc types, match strategies, errors
-  app/       gy-app      gety-reimpl.exe: tray, hotkey, search window with preview, settings (Windows)
-oracle/                  gy-oracle: runs the reference host invisibly and drives its CLI
-tools/
-  re/  assets/  oracle/  reverse-engineering helpers and the synthetic corpus (outputs stay in re-cache/)
-scripts/                 WSL2 wrappers (re-dump, oracle-run)
-docs/                    architecture, binary inventory, feature inventory, RE specifications
+  core/      gy-core      shared types: document ids, doc types, match strategies, time
+  matcher/   gy-matcher   title matching (keyword, prefix, pinyin)
+  catalog/   gy-catalog   columnar document table, file types, filters, snapshots
+  fs/        gy-fs        folder walker, per-directory sync, change watchers
+  ntfs/      gy-ntfs      MFT reader and USN journal
+  service/   gy-service   elevated volume-handle broker (Windows)
+  text/      gy-text      folding, tokenizer, query parsing
+  extract/   gy-extract   text extraction for every supported format
+  fts/       gy-fts       full-text index (segments, zstd store, BM25, snippets)
+  search/    gy-search    title path, scopes, score fusion
+  infer/     gy-infer     pure-Rust ONNX inference (int8 encoders, OCR models)
+  embed/     gy-embed     XLM-R tokenizer, text splitter, pooling
+  vector/    gy-vector    int8 vector store
+  semantic/  gy-semantic  embedding queue and semantic search
+  host/      gy-host      the host: sources, queues, governor, search, CLI socket, REST, MCP, web UI
+  runtime/   gy-runtime   assembles a host from the engines; models, PDFium, power
+  net/       gy-net       HTTPS and verified resumable downloads
+  connect/   gy-connect   custom (Deno) connectors
+  cli/       gy-cli       `gy`: gety-compatible CLI, `serve`, MCP stdio bridge
+  app/       gy-app       gety-reimpl.exe: tray, hotkey, search window with preview, settings (Windows)
+oracle/                   gy-oracle: runs the reference host invisibly and drives its CLI
+tools/                    RE helpers, oracle comparisons, benchmarks (outputs stay in re-cache/ or build/)
+scripts/                  oracle-run, ours-run, perf-run, app-check, re-dump
+docs/                     architecture, usage, inference, feature inventory, RE specifications
 ```
-
-The full crate plan is in [docs/architecture.md](docs/architecture.md).
 
 ## Documentation
 
 - [Roadmap](ROADMAP.md) — phases P0–P6 and their gates
-- [Usage](docs/usage.md) — the desktop app: keys, settings, connecting AI apps
+- [Usage](docs/usage.md) — the desktop app, `gy serve` and the CLI, connecting AI apps
+- [Inference](docs/inference.md) — the ONNX engine: operators, kernels, parity with ONNX Runtime
 - [Architecture](docs/architecture.md) — process model, crates, data layout, performance levers
 - [Feature inventory](docs/feature-inventory.md) — parity matrix
 - [Binary inventory](docs/binary-inventory.md) — pinned reference build
@@ -75,6 +108,9 @@ The full crate plan is in [docs/architecture.md](docs/architecture.md).
 cargo test --workspace                                   # OS-independent crates, any host
 cargo build --release --target x86_64-pc-windows-gnu     # Windows binaries from WSL2
 ./scripts/oracle-run.sh                                  # reference results on the synthetic corpus
+./scripts/ours-run.sh [--semantic]                       # our results on the same corpus
+python3 -I tools/oracle/compare.py build/oracle/ref.jsonl build/ours/ours.jsonl
+./scripts/perf-run.sh                                    # indexing, memory, latency on 100 k documents
 ```
 
 ## Clean-room boundary

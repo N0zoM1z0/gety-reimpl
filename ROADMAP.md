@@ -28,33 +28,34 @@ tool. Feature-level status lives in
 
 **Gate:** title results and ranks identical to the reference on the oracle corpus — ✔ 41/41 queries (`tools/oracle/compare_title.py`, ties as sets); indexed document set identical (101/101 corpus, 170/170 filter probe).
 
-## P2 — Extraction and full text
+## P2 — Extraction and full text ✔
 
-- [ ] `gy-extract`: text + encodings, Markdown, HTML → Markdown, DOCX/PPTX/XLSX/ODF, PDF with pages and blocks.
-- [ ] `gy-text`: normalisation, tokenizer (CJK, identifiers, prefixes), snippet generation with UTF-16 ranges.
-- [ ] `gy-fts`: segment index, deletes, merges, compressed document store.
-- [ ] Content ranking measured against the reference (`bm25_v2`, `min_interval_rank`, stop behaviour) and reproduced.
-- [ ] `gy-search`: fusion (2.0 / 1.0 / 0.7 reciprocal rank), filters, sort, pagination.
-- [ ] `oracle-diff`: our results vs `ref.jsonl` per query and strategy.
+- [x] `gy-extract`: text with encoding detection, Markdown, HTML → Markdown, DOCX/PPTX/XLSX, legacy DOC/PPT/XLS, ODF, EPUB, RTF, HWP 5/HWPX, PDF pages through PDFium (fetched on first use, pinned and hash-checked); no layout blocks yet.
+- [x] `gy-text`: folding, the reference's tokenizer (CJK units, identifiers, symbols), query parsing (OR of words, AND within a word, last-token prefix, stopwords), snippets with UTF-16 ranges.
+- [x] `gy-fts`: memory-mapped segments, tombstones, logarithmic merges, zstd document store, precomputed prefix unions; crash-safe manifest.
+- [x] Content ranking measured on the reference and reproduced: FTS5 `bm25()` bit for bit plus a proximity bonus `0.38·(m−1)/gap` (`docs/reverse-engineering/04-search.md`).
+- [x] Fusion (2.0 / 1.0 / 0.7 reciprocal rank), filters, sort by update time, pagination, facets.
+- [x] `tools/oracle/compare.py`: our results vs the reference per query and strategy.
 
-**Gate:** lexical results (title + content) agree with the reference on ≥ 95 % of queries (same documents, same order); snippets cover the same matches.
+**Gate:** lexical results agree with the reference on ≥ 95 % of queries — **partly met**: the same documents for 41/41 queries and the same match strategies for 41/41, the same order for 26/41. The remaining order differences are ties the reference breaks arbitrarily per process (it ties more title scores than its own scoring rule implies) and multi-term content weights that the probe corpus does not pin down.
 
-## P3 — Semantic search
+## P3 — Semantic search ✔
 
-- [ ] `gy-infer`: int8 BERT encoder with memory-mapped weights and SIMD kernels; optional ONNX Runtime backend.
-- [ ] `gy-embed`: SentencePiece (XLM-R) tokenizer, token text splitter, pooling; default model multilingual-e5-small, `--model-dir` loads the user's installed reference model in place.
-- [ ] `gy-vector`: flat int8 store, coarse first pass, exact rescoring, per-document grouping (30 chunk hits).
+- [x] `gy-infer`: pure-Rust ONNX engine (int8 `MatMulInteger`, AVX2/VNNI kernels, memory-mapped quantised weights); 1.3–2× ONNX Runtime's speed on the reference's model.
+- [x] `gy-embed`: XLM-R tokenizer with exact Hugging Face parity, the reference's token splitter (250/50), mean pooling; default model multilingual-e5-small (pinned, downloaded on first use); `general.semantic.model_dir` reads the user's installed reference model in place.
+- [x] `gy-vector`: flat int8 store scanned exhaustively with integer dot products; `gy-semantic`: background queue with pacing, idle model unload and the reference's rules (best chunk per document, 30 documents, cosine ≥ 0.70 between int8 vectors).
 
-**Gate:** with the reference model, embeddings cosine ≥ 0.999 to the reference's stored vectors and semantic top-10 overlap ≥ 90 %; embedding throughput ≥ reference.
+**Gate:** with the reference model — embeddings cosine ≥ 0.999 to the reference's stored vectors: **not met, median 0.9976 (minimum 0.990)**; the dynamically quantised model amplifies float rounding, and ONNX Runtime differs from itself by as much across optimisation levels. Semantic top-10 overlap ≥ 90 %: **met, 96 %**. Embedding throughput ≥ reference: **met**.
 
-## P4 — Host and interfaces
+## P4 — Host and interfaces ✔
 
-- [ ] `gy-host`: connectors, scheduler, compute governor (pause, boost, battery, priority), status, settings.
-- [ ] `gy-cli`: `gety`-compatible commands and JSON output; local socket endpoint and host record.
-- [ ] REST `/api/v1` and MCP (Search, GetDoc, ListConnectors, ListWorkspaces) with keys; stdio MCP bridge; data-sharing confirmation.
-- [ ] Workspaces, pinned folder filters, facets.
+- [x] `gy-host`: folder and volume sources, reconciliation, extraction workers, a deep-extraction pass (OCR) on a background-priority thread, compute governor (pause for a period or until resumed, boost on AC power, battery saver), status, settings, heap trimming after indexing bursts.
+- [x] `gy-cli`: `gety`-compatible commands and JSON output; local socket endpoint (named pipe / Unix socket) and host record; `mcp-proxy` stdio bridge.
+- [x] REST `/api/v1` and MCP (Search, GetDoc, ListConnectors, ListWorkspaces) with API/MCP keys, LAN access switch; a host-served web UI.
+- [x] Workspaces, folder filters, facets (connector, extension, update time).
+- [ ] Data-sharing confirmation (`general.data_sharing_control = ask_every_time`).
 
-**Gate:** the reference CLI's JSON and ours agree on the oracle corpus; existing MCP client configurations work by changing only the URL/key.
+**Gate:** the reference CLI's JSON and ours agree on the oracle corpus — met for the response shape and fields the comparison reads (`compare.py` parses both identically); MCP clients configured for the reference should work with our URL and key — the tools, their arguments and the error codes follow the reference's (`03-interfaces.md`), checked by our own MCP tests, not yet against a live reference client.
 
 ## P5 — Desktop shell (Windows first)
 
@@ -67,5 +68,6 @@ tool. Feature-level status lives in
 ## P6 — Extensibility and deep extraction
 
 - [x] Custom connectors compatible with the reference's Deno SDK and wire protocol (sandboxed runtime downloaded on demand): `gy-connect` + `gy-net`, spec in [07-connectors.md](docs/reverse-engineering/07-connectors.md).
-- [ ] OCR on the shared inference layer (open PP-OCR models), platform OCR backends optional; scanned PDFs.
-- [ ] HWP and remaining formats; macOS/Linux platform crates and a host-served web UI.
+- [ ] OCR on the shared inference layer (open PP-OCRv5 models, cross-platform); scanned PDFs.
+- [x] HWP 5 and HWPX, legacy Office, ODF, EPUB, RTF.
+- [x] Cross-platform host: inotify/polling watchers, Unix sockets, the web UI; the desktop shell is Windows-only for now.

@@ -30,59 +30,63 @@ first and macOS/Linux later.
 - No WebView, no Deno, no ONNX Runtime and no download helper are loaded
   unless the feature that needs them is in use.
 
-## Crates (planned; `gy-` prefix)
+## Crates (`gy-` prefix)
 
 ```text
-gy-core      shared types: document ids, doc types, match strategies, errors      ✔ P0
+gy-core      shared types: document ids, doc types, match strategies, time       ✔ P0
 gy-matcher   title matching: keyword, prefix, pinyin (from lr-matcher)            ✔ P1
 gy-catalog   columnar document table, types, filters, snapshot (from lr-index)    ✔ P1
 gy-fs        portable folder walker and change watchers (ReadDirectoryChangesW,
              inotify, polling) and per-directory sync                             ✔ P1
 gy-ntfs      MFT reader and USN journal (from lr-ntfs; Windows parts gated)        ✔ P1
 gy-service   elevated read-only volume-handle broker (from lr-service, Windows)   ✔ P1
-gy-text      normalisation (case, diacritics, scripts), tokenizer (CJK aware),
-             snippets with UTF-16 highlight ranges                                P2
+gy-text      folding, the reference's tokenizer, query parsing, proximity         ✔ P2
 gy-extract   text extraction: plain text + encodings, Markdown, HTML→Markdown,
-             DOCX/PPTX/XLSX/ODF (zip + XML), PDF (PDFium, loaded dynamically),
-             HWP; Windows IFilter only as an optional fallback                    P2
+             DOCX/PPTX/XLSX, DOC/PPT/XLS, ODF, EPUB, RTF, HWP/HWPX, PDF (PDFium
+             loaded dynamically, fetched on first use)                            ✔ P2
 gy-fts       full-text index: memory-mapped immutable segments, tombstones in an
              atomic manifest, merges, zstd document store, BM25, snippets          ✔ P2
-gy-infer     int8 transformer inference (BERT encoder; OCR det/rec), memory-mapped
-             weights, SIMD kernels; optional ONNX Runtime backend for parity      P3
-gy-embed     XLM-R SentencePiece tokenizer, token text splitter, pooling          P3
-gy-vector    flat int8 vectors, coarse 4-bit/binary prefilter + exact rescoring   P3
-gy-ocr       PP-OCR-style detection + recognition on gy-infer; platform OCR
-             (Windows.Media.Ocr, macOS Vision) as optional backends               P6
-gy-search    query parsing, the three retrieval paths, weighted reciprocal-rank
-             fusion, filters (connector, extension, folder, time, workspace), facets P2–P3
-gy-host      the daemon: connectors, queues, compute governor, settings, endpoints P4
+gy-search    title path, scopes, weighted reciprocal-rank fusion                  ✔ P2
+gy-infer     pure-Rust ONNX inference (int8 BERT encoders, OCR det/rec),
+             memory-mapped weights, AVX2/VNNI kernels                             ✔ P3
+gy-embed     XLM-R tokenizer (HF parity), token text splitter, pooling            ✔ P3
+gy-vector    flat int8 vectors, exhaustive integer-dot-product scan               ✔ P3
+gy-semantic  embedding queue, pacing, model load/unload, semantic search          ✔ P3
+gy-ocr       PP-OCRv5 detection + recognition on gy-infer, image decoding          P6
+gy-host      the daemon: sources, queues, deep pass, governor, settings,
+             search service, CLI socket, REST, MCP, web UI                        ✔ P4
+gy-runtime   assembles a host from the engine crates (extractor, full text,
+             semantic, models, PDFium, power governor)                            ✔ P4
 gy-net       blocking HTTPS (rustls): redirects, env proxies, verified resumable
              downloads (connector packages, the Deno runtime, models)             ✔ P6
 gy-connect   custom connectors: manifests, Deno sandbox flags, own runner + SDK,
              GitHub/npm installers, version switching, poll scheduler             ✔ P6
-gy-cli       `gety`-compatible command line + stdio MCP bridge                     P4
+gy-cli       `gy`: `gety`-compatible command line, `serve`, stdio MCP bridge       ✔ P4
 gy-app       Windows desktop shell: tray, hotkey, search window, preview, settings ✔ P5
 gy-oracle    differential harness against the reference (Windows)                 ✔ P0
 ```
 
-## Data layout (planned)
+## Data layout
 
 | Data | Reference | gety-reimpl |
 | --- | --- | --- |
-| Documents and titles | SQLite table per connector, hydrated into memory at start | Columnar table (≈25 bytes + name per row, as in listary-reimpl), snapshot + append-only journal, loaded with a few large reads |
-| Full text | Plain `content` column + FTS5 (contentless) | `gy-fts`: immutable memory-mapped segment files (zstd-3 document store in ~64 KiB blocks, front-coded term dictionary, varint doc-gap + tf postings without positions, stored unions for heavy 1–3 character prefixes, per-document keys and token counts) listed with their tombstones in a `MANIFEST` replaced atomically per commit; an in-memory write buffer, logarithmic merges; snippets rebuilt from the stored text. ≈ 14 % of the text for postings + dictionaries |
-| Embeddings | int8 BLOB per chunk in SQLite + Q4 copy in memory | One flat file of int8 vectors (memory-mapped) + a compact coarse code for the first pass |
-| Queues | SQLite tables | Derived from per-document extraction state in the catalog; no separate queue store |
+| Documents and titles | SQLite table per connector, hydrated into memory at start | Columnar table (≈25 bytes + name per row, as in listary-reimpl), snapshot written atomically, loaded with a few large reads; volume sources resume from their USN journal position |
+| Full text | Plain `content` column + FTS5 (contentless) | `gy-fts`: immutable memory-mapped segment files (zstd-3 document store in ~16 KiB blocks, front-coded term dictionary, varint doc-gap + tf postings without positions, stored unions for heavy 1–3 character prefixes, per-document keys and token counts) listed with their tombstones in a `MANIFEST` replaced atomically per commit; an in-memory write buffer, logarithmic merges; snippets rebuilt from the stored text. ≈ 14 % of the text for postings + dictionaries |
+| Embeddings | int8 BLOB per chunk in SQLite + Q4 copy in memory | One append-only file of int8 vectors with a `1/‖q‖` scale per vector (memory-mapped, scanned exhaustively; tombstone records, compaction); `model.txt` names the model and format that built it |
+| Queues | SQLite tables | Derived from per-document extraction state in the catalog (pending, awaiting deep pass); missing vectors are found by comparing the catalog with the vector store; no separate queue store |
+| Pause state | `general.indexing_pause` setting | `indexing_pause.json` (until resumed or until a time) |
 | Settings, connectors, workspaces | JSON + SQLite rows | JSON files written atomically |
 | Models | ORT session with a mapped copy | Weights memory-mapped; the 96 MB token-embedding table is paged in by row, so only touched rows become resident |
 
 ## Performance levers
 
-- Only the work a query needs: title and content paths prune by score
-  upper bounds (block-max), semantic search scans compact codes and
-  rescores a short list.
-- Incremental work everywhere: USN/watchers feed changes; content hashes
-  skip re-extraction and re-embedding of unchanged text.
+- Only the work a query needs: the title path is a parallel masked scan,
+  the content path reads compact postings and stored prefix unions, the
+  proximity re-rank and the snippets of a result page decompress each
+  document block once, in parallel; the semantic path is one integer
+  dot-product scan.
+- Incremental work everywhere: USN/watchers feed changes; only changed
+  documents are re-extracted and re-embedded.
 - Models load on first use and unload when idle; inference runs at low
   priority, paced by the compute governor (battery, user activity, pause,
   boost).
