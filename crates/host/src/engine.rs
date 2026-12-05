@@ -14,7 +14,7 @@ use crate::plug::{ContentIndex, Extractor, SemanticIndex};
 use crate::settings::Settings;
 use gy_catalog::{Catalog, Change, DocState, EntryId, Filter};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -57,6 +57,67 @@ pub struct Workspace {
     pub updated_from: Option<String>,
     #[serde(default)]
     pub updated_to: Option<String>,
+}
+
+/// How a scheduled folder or volume source is kept current
+/// (`extra.update_schedule`, the reference's schedule shapes). Sources
+/// without one are watched for changes instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderSchedule {
+    /// Only on request (`connector poll`).
+    Manual,
+    /// Every N seconds (at least 60).
+    Interval(u64),
+    /// Once a day at this many seconds after local midnight.
+    Daily(u32),
+}
+
+impl FolderSchedule {
+    pub fn parse(v: &serde_json::Value) -> Result<FolderSchedule, String> {
+        if let Some(n) = v.get("interval").and_then(serde_json::Value::as_u64) {
+            return Ok(FolderSchedule::Interval(n.max(60)));
+        }
+        match v.get("strategy").and_then(serde_json::Value::as_str) {
+            Some("manual") => Ok(FolderSchedule::Manual),
+            Some("interval") => {
+                let n = v.get("interval_seconds").and_then(serde_json::Value::as_u64).ok_or("an interval schedule needs interval_seconds")?;
+                Ok(FolderSchedule::Interval(n.max(60)))
+            }
+            Some("daily") => {
+                let t = v.get("time").and_then(serde_json::Value::as_str).ok_or("a daily schedule needs a time (HH:mm)")?;
+                let parts: Vec<u32> = t.split(':').map(|x| x.parse::<u32>()).collect::<Result<_, _>>().map_err(|_| format!("bad time {t}"))?;
+                match parts[..] {
+                    [h, m] if h < 24 && m < 60 => Ok(FolderSchedule::Daily(h * 3600 + m * 60)),
+                    [h, m, s] if h < 24 && m < 60 && s < 60 => Ok(FolderSchedule::Daily(h * 3600 + m * 60 + s)),
+                    _ => Err(format!("bad time {t} (HH:mm or HH:mm:ss)")),
+                }
+            }
+            _ => Err("the schedule needs a strategy: manual, interval or daily".into()),
+        }
+    }
+
+    /// Whether a run is due at `now` (Unix seconds) after one at `last`,
+    /// with the local time `offset` seconds from UTC.
+    pub fn due(self, last: i64, now: i64, offset: i64) -> bool {
+        match self {
+            FolderSchedule::Manual => false,
+            FolderSchedule::Interval(n) => now >= last + n as i64,
+            FolderSchedule::Daily(t) => {
+                let today = (now + offset).div_euclid(86_400) * 86_400 + i64::from(t) - offset;
+                now >= today && last < today
+            }
+        }
+    }
+}
+
+impl SourceConfig {
+    /// The source's update schedule; `None` means watched for changes.
+    pub fn schedule(&self) -> Option<FolderSchedule> {
+        if self.kind == "custom" {
+            return None;
+        }
+        self.extra.get("update_schedule").and_then(|v| FolderSchedule::parse(v).ok())
+    }
 }
 
 /// The pieces a host is assembled from.
@@ -598,7 +659,7 @@ impl Engine {
         }
     }
 
-    fn restart_watchers(&self) {
+    pub(crate) fn restart_watchers(&self) {
         self.watchers.lock().unwrap().clear();
         let journaled = self.journaled.lock().unwrap().clone();
         for s in self.sources().iter().filter(|s| s.enabled && s.kind != "custom" && !journaled.contains(&s.id)) {
@@ -607,6 +668,9 @@ impl Engine {
     }
 
     fn start_watcher(&self, s: &SourceConfig) {
+        if s.schedule().is_some() {
+            return;
+        }
         match gy_fs::watch::Watcher::start(Path::new(&s.path)) {
             Ok((w, rx)) => {
                 self.watchers.lock().unwrap().push(w);
@@ -653,6 +717,8 @@ impl Engine {
         }
         let e = self.clone();
         std::thread::Builder::new().name("gy-deep".into()).spawn(move || e.deep_worker()).ok();
+        let e = self.clone();
+        std::thread::Builder::new().name("gy-schedule".into()).spawn(move || e.scheduler()).ok();
         let e = self.clone();
         std::thread::Builder::new().name("gy-housekeeping".into()).spawn(move || e.housekeeping()).ok();
     }
@@ -808,6 +874,30 @@ impl Engine {
             let expired = self.paused_until.lock().unwrap().is_some_and(|u| crate::now_unix() as u64 >= u);
             if expired {
                 self.resume_ai();
+            }
+        }
+    }
+
+    /// Re-scan scheduled sources when they are due. The start-up
+    /// reconciliation counts as a run, so the clocks start at start-up.
+    fn scheduler(&self) {
+        let start = crate::now_unix();
+        let mut last: HashMap<String, i64> = HashMap::new();
+        while !self.stopping.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+            if self.reconciling.load(Ordering::SeqCst) {
+                continue;
+            }
+            let now = crate::now_unix();
+            let offset = i64::from(crate::local_offset_secs(now));
+            for s in self.sources() {
+                let Some(sched) = s.schedule().filter(|_| s.enabled) else { continue };
+                let prev = *last.entry(s.id.clone()).or_insert(start);
+                if sched.due(prev, now, offset) {
+                    last.insert(s.id.clone(), now);
+                    log(&format!("scheduled update of {}", s.name));
+                    self.resync_source(&s);
+                }
             }
         }
     }

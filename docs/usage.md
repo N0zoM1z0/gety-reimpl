@@ -124,6 +124,8 @@ CLI, and accepts the same global `--json` and `--host` options.
 ```bash
 gy serve [--api-port N]                 # host: CLI socket, REST + MCP on 127.0.0.1:31226, web UI at /
 gy connector add ~/Documents --name Docs
+gy connector configure folder_1 --schedule daily --at 03:00   # re-scan on a schedule instead of watching
+gy connector configure folder_1 --schedule default            # back to watching for changes
 gy search "quarterly budget" [-n 20] [--ext pdf,md] [--no-semantic-search] [--match-scope title]
 gy doc get <connector_id> <doc_id>
 gy status                               # documents, pending, awaiting OCR, semantic progress, errors

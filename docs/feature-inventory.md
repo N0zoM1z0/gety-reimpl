@@ -7,7 +7,7 @@ unlimited here.
 
 | Area | Feature | Phase | Status | Verified by |
 | --- | --- | --- | --- | --- |
-| **Sources** | Folder connectors: walk, change watching, update strategy (automatic / scheduled) | P1 | walk, sync, watchers and start-up reconciliation done; a scheduled (non-watching) update strategy for folders not yet | `gy-fs` tests, `gy-host` tests |
+| **Sources** | Folder connectors: walk, change watching, update strategy (automatic / scheduled) | P1 | done: watched (automatic) or scheduled (manual / interval / daily, `gy connector configure <id> --schedule …`), start-up reconciliation | `gy-fs` tests, `gy-host` tests |
 | | NTFS volume connectors: MFT enumeration, USN journal, elevated helper | P1 | ported (documents + folders only, change events) | `gy-ntfs` tests, mkntfs image |
 | | Filters: hidden/system/temp, file-name and path globs, excluded extensions and groups, excluded folders | P1 | done (built-ins measured) | probe corpus 170/170 |
 | | File-type policies (built-in registry, enabled/ocr/semantic per type) | P1 | done; changing a policy reconciles the sources and the deep queue | `filetype` tests, `gy-host` tests |

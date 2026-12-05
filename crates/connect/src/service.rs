@@ -859,7 +859,11 @@ impl Connectors {
     pub fn handle(&self, engine: &Engine, method: &str, params: &Value) -> Option<Value> {
         let res = match method {
             "connector.install" => self.install(params),
-            "connector.configure" => self.configure(params),
+            "connector.configure" => {
+                // Folder and drive sources are configured by the host.
+                Self::is_custom(engine, params)?;
+                self.configure(params)
+            }
             "connector.outdated" => self.outdated(),
             "connector.update" => self.update(params),
             "connector.versions" => self.versions(params),

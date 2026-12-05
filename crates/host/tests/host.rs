@@ -419,3 +419,42 @@ fn data_sharing_asks_when_configured() {
     e.stop();
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn folder_schedules() {
+    use gy_host::engine::FolderSchedule as S;
+    assert_eq!(S::parse(&json!({"strategy": "manual"})), Ok(S::Manual));
+    assert_eq!(S::parse(&json!({"strategy": "interval", "interval_seconds": 5})), Ok(S::Interval(60)));
+    assert_eq!(S::parse(&json!({"interval": 600})), Ok(S::Interval(600)));
+    assert_eq!(S::parse(&json!({"strategy": "daily", "time": "09:30"})), Ok(S::Daily(9 * 3600 + 1800)));
+    assert!(S::parse(&json!({"strategy": "daily", "time": "25:00"})).is_err());
+    assert!(S::parse(&json!({})).is_err());
+    // Interval: due once the time has passed.
+    assert!(!S::Interval(60).due(1000, 1059, 0) && S::Interval(60).due(1000, 1060, 0));
+    // Daily at 09:00 UTC+1 (08:00 UTC): day 0 08:00 UTC is t = 28 800.
+    let d = S::Daily(9 * 3600);
+    assert!(!d.due(0, 28_799, 3600) && d.due(0, 28_800, 3600) && !d.due(28_800, 30_000, 3600));
+    assert!(!S::Manual.due(0, i64::MAX / 2, 0));
+
+    // A manually scheduled folder is not watched; a poll catches up.
+    let (e, base, docs) = setup("sched");
+    e.add_source(&docs.to_string_lossy(), None).unwrap();
+    assert!(e.wait_idle(Duration::from_secs(10)));
+    let r = e.dispatch(&json!({"method": "connector.configure", "params": {"id": "folder_1", "schedule": {"strategy": "manual"}}}));
+    assert_eq!(r["result"]["update_strategy"], "scheduled", "{r}");
+    let r = e.dispatch(&json!({"method": "connector.configure", "params": {"id": "folder_1", "config": {"x": 1}}}));
+    assert_eq!(r["error"]["kind"], "request_validation_failed", "{r}");
+    std::fs::write(docs.join("unwatched note.txt"), "zeppelin").unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "zeppelin"}}));
+    assert_eq!(r["result"]["total_count"], 0, "{r}");
+    e.dispatch(&json!({"method": "connector.poll", "params": {"id": "folder_1"}}));
+    assert!(e.wait_idle(Duration::from_secs(10)));
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "zeppelin"}}));
+    assert_eq!(r["result"]["total_count"], 1, "{r}");
+    // Back to watching.
+    let r = e.dispatch(&json!({"method": "connector.configure", "params": {"id": "folder_1", "schedule": "default"}}));
+    assert_eq!(r["result"]["update_strategy"], "automatic", "{r}");
+    e.stop();
+    let _ = std::fs::remove_dir_all(base);
+}

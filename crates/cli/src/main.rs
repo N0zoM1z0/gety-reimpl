@@ -250,8 +250,16 @@ fn run(raw: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
                 println!("host     {} {} (pid {})", s["host"]["kind"].as_str().unwrap_or(""), s["host"]["version"].as_str().unwrap_or(""), s["host"]["pid"]);
                 println!("data     {}", s["host"]["data_dir"].as_str().unwrap_or(""));
                 println!("api      {}", s["host"]["api"].as_str().unwrap_or(""));
-                println!("indexed  {} documents, {} pending, {} failed", i["files"], i["pending_extract"], i["failed"]);
-                println!("semantic {} done, {} pending{}", i["semantic_done"], i["semantic_pending"], if i["paused"] == true { " (paused)" } else { "" });
+                println!("indexed  {} documents, {} pending, {} awaiting OCR, {} failed", i["files"], i["pending_extract"], i["awaiting_deep"], i["failed"]);
+                println!("semantic {} done, {} pending", i["semantic_done"], i["semantic_pending"]);
+                let state = match (i["paused"] == true, i["paused_until"].as_str(), i["boosting"] == true) {
+                    (true, Some(until), _) => format!("AI indexing paused until {until}"),
+                    (true, None, _) => "AI indexing paused until resumed".to_string(),
+                    (false, _, true) => "boosting (full speed until done)".to_string(),
+                    _ if i["complete"] == true => "complete".to_string(),
+                    _ => "indexing".to_string(),
+                };
+                println!("state    {state}");
                 for e in s["errors"].as_array().into_iter().flatten() {
                     println!("error    {}: {}", e["key"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or(""));
                 }

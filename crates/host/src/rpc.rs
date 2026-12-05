@@ -99,6 +99,37 @@ impl Engine {
                 }
                 None => err("resource_not_found", "no such connector"),
             },
+            "connector.configure" => {
+                // Folder and volume sources: only their update schedule.
+                let Some(src) = self.sources().into_iter().find(|c| Some(c.id.as_str()) == s(&p, "id")) else {
+                    return err("resource_not_found", "no such connector");
+                };
+                if p.get("config").is_some_and(|v| !v.is_null()) || p.get("set").and_then(Value::as_object).is_some_and(|m| !m.is_empty()) {
+                    return err("request_validation_failed", "folder and drive sources have no configuration besides --schedule");
+                }
+                let mut extra = if src.extra.is_object() { src.extra.clone() } else { json!({}) };
+                match p.get("schedule") {
+                    None => {}
+                    Some(Value::Null) => {
+                        extra.as_object_mut().map(|m| m.remove("update_schedule"));
+                    }
+                    Some(Value::String(d)) if d == "default" => {
+                        extra.as_object_mut().map(|m| m.remove("update_schedule"));
+                    }
+                    Some(v) => match crate::engine::FolderSchedule::parse(v) {
+                        Ok(_) => extra["update_schedule"] = v.clone(),
+                        Err(e) => return err("request_validation_failed", e),
+                    },
+                }
+                if let Err(e) = self.set_source_extra(&src.id, extra) {
+                    return err("internal_error", e);
+                }
+                self.restart_watchers();
+                match self.sources().into_iter().find(|c| c.id == src.id) {
+                    Some(c) => ok(self.source_json(&c)),
+                    None => err("resource_not_found", "no such connector"),
+                }
+            }
             "connector.rebuild" => match self.rebuild_source(s(&p, "id").unwrap_or("")) {
                 Ok(()) => ok(json!({"accepted": true})),
                 Err(e) => err("resource_not_found", e),
@@ -223,7 +254,9 @@ impl Engine {
             }
             None => (0, 0),
         };
-        json!({"id": c.id, "name": c.name, "type": c.kind, "path": c.path, "rootPath": c.path, "enabled": c.enabled, "documents": docs, "extracted": done})
+        let schedule = c.extra.get("update_schedule").cloned().unwrap_or(Value::Null);
+        json!({"id": c.id, "name": c.name, "type": c.kind, "path": c.path, "rootPath": c.path, "enabled": c.enabled, "documents": docs, "extracted": done,
+               "update_strategy": if c.schedule().is_some() { "scheduled" } else { "automatic" }, "update_schedule": schedule})
     }
 
     /// `gety status` shape.
