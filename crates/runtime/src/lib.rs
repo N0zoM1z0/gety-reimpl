@@ -5,7 +5,7 @@
 //! (workers, watchers, CLI socket, REST/MCP server, host record). Both the
 //! desktop app and `gy serve` go through here.
 
-use gy_host::plug::{Extracted, Extractor};
+use gy_host::plug::{ContentIndex, Extracted, Extractor, Snippet};
 use gy_host::{Engine, Parts, Paths};
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +31,45 @@ impl Extractor for FileExtractor {
     }
 }
 
+/// The full-text index (`gy-fts`) behind the host's content trait.
+struct Fts(gy_fts::Index);
+
+impl ContentIndex for Fts {
+    fn upsert(&self, key: u64, text: &str, markdown: bool) -> std::io::Result<()> {
+        self.0.upsert(key, text, if markdown { gy_fts::Format::Markdown } else { gy_fts::Format::Plain })
+    }
+    fn delete(&self, key: u64) -> std::io::Result<()> {
+        self.0.delete(key)
+    }
+    fn commit(&self) -> std::io::Result<()> {
+        self.0.commit()
+    }
+    fn search(&self, q: &gy_text::Query, filter: &dyn Fn(u64) -> bool, limit: usize) -> (Vec<(u64, f64)>, usize) {
+        let (hits, total) = self.0.search(q, filter, limit);
+        (hits.into_iter().map(|h| (h.key, h.score)).collect(), total)
+    }
+    fn snippets(&self, key: u64, q: &gy_text::Query, max: usize) -> Vec<Snippet> {
+        self.0
+            .snippets(key, q, max)
+            .into_iter()
+            .map(|s| Snippet { text: s.text, utf16_offset: s.utf16_offset, utf16_len: s.utf16_len, highlights: s.highlights })
+            .collect()
+    }
+    fn content(&self, key: u64) -> Option<(String, bool)> {
+        self.0.content(key).map(|(t, f)| (t, matches!(f, gy_fts::Format::Markdown)))
+    }
+    fn contains(&self, key: u64) -> bool {
+        self.0.contains(key)
+    }
+    fn maintain(&self) -> std::io::Result<()> {
+        self.0.maintain()
+    }
+    fn stats(&self) -> serde_json::Value {
+        let s = self.0.stats();
+        serde_json::json!({"docs": s.docs, "tokens": s.tokens, "segments": s.segments, "disk_bytes": s.disk_bytes, "memory_bytes": s.memory_bytes})
+    }
+}
+
 /// Where a PDFium library may be: `GY_PDFIUM`, next to the executable, or
 /// in the profile's runtime folder.
 fn pdfium_path(paths: &Paths) -> Option<std::path::PathBuf> {
@@ -44,7 +83,8 @@ fn pdfium_path(paths: &Paths) -> Option<std::path::PathBuf> {
 /// The engines available in this build.
 pub fn parts(paths: &Paths) -> std::io::Result<Parts> {
     let opts = gy_extract::Options { pdfium: pdfium_path(paths), ..Default::default() };
-    Ok(Parts { extractor: Some(Arc::new(FileExtractor { opts })), content: None, semantic: None })
+    let content: Arc<dyn ContentIndex> = Arc::new(Fts(gy_fts::Index::open(&paths.fts())?));
+    Ok(Parts { extractor: Some(Arc::new(FileExtractor { opts })), content: Some(content), semantic: None })
 }
 
 /// Open the default profile and run every front door until `gy stop`.

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run gety-reimpl over the oracle corpus and record every query of
+# tools/oracle/queries.txt in the reference's format (build/ours/ours.jsonl),
+# for tools/oracle/compare.py.
+#
+# Usage: ./scripts/ours-run.sh [--semantic] [-n N]
+# A private profile in build/ours/home is used and removed afterwards.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT_DIR}"
+SEM=0
+LIMIT=50
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --semantic) SEM=1 ;;
+    -n) LIMIT="$2"; shift ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+WINTEMP="$(cmd.exe /c 'echo %TEMP%' 2>/dev/null </dev/null | tr -d '\r')"
+CORPUS="$(wslpath -u "${WINTEMP}")/gy-oracle-corpus"
+[[ -d "${CORPUS}" ]] || python3 -I tools/oracle/gen_corpus.py "${CORPUS}"
+
+cargo build --release -p gy-cli
+GY="${ROOT_DIR}/target/release/gy"
+export GY_HOME="${ROOT_DIR}/build/ours/home"
+rm -rf "${GY_HOME}"
+mkdir -p build/ours
+"${GY}" serve --api-port 0 2>build/ours/serve.log &
+trap '"${GY}" stop >/dev/null 2>&1 || true' EXIT
+for _ in $(seq 50); do "${GY}" status >/dev/null 2>&1 && break; sleep 0.2; done
+"${GY}" connector add "${CORPUS}" --name oracle-corpus >/dev/null
+for _ in $(seq 600); do
+  pending="$("${GY}" --json status | python3 -I -c 'import json,sys; i=json.load(sys.stdin)["indexing"]; print(i["pending_extract"] + i["semantic_pending"])')"
+  [[ "${pending}" == 0 ]] && break
+  sleep 0.5
+done
+sleep 1
+flag=(--no-semantic-search)
+[[ ${SEM} == 1 ]] && flag=()
+: >build/ours/ours.jsonl
+while IFS= read -r q; do
+  [[ -z "${q// }" || "${q}" == \#* ]] && continue
+  "${GY}" --json search "${q}" -n "${LIMIT}" "${flag[@]}" |
+    python3 -I -c 'import json,sys; q=sys.argv[1]; s=sys.argv[2]=="1"; print(json.dumps({"query": q, "semantic": s, "response": json.load(sys.stdin)}, ensure_ascii=False))' "${q}" "${SEM}" \
+    >>build/ours/ours.jsonl
+done <tools/oracle/queries.txt
+echo "wrote build/ours/ours.jsonl ($(wc -l <build/ours/ours.jsonl) lines)"
