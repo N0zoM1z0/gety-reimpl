@@ -61,7 +61,7 @@ tool. Feature-level status lives in
 
 - [x] Native search window (Direct2D/DirectWrite), hotkey, tray, single instance, results with snippets (`gy-app`, binary `gety-reimpl`).
 - [ ] Previews: text/Markdown with highlights ✔, images (WIC) ✔, system preview handlers ✔ (`F3`, out of process), WebView2 PDF viewer on demand.
-- [x] Settings ✔ (sources, switches, hotkey, language, data sharing, keys), scope wizard ✔ (first launch and tray), MCP client integration writer ✔ (Claude Desktop, Cursor, VS Code), data directory move ✔ (`gy data move`), offline packages ✔ (`gy assets export/import`).
+- [x] Settings ✔ (sources, switches, hotkey, language, data sharing, keys), scope wizard ✔ (first launch and tray), MCP client integration writer ✔ (10 apps, shared with `gy mcp connect`), data directory move ✔ (`gy data move`), offline packages ✔ (`gy assets export/import`).
 - [x] Drag out (shell data object), English and Simplified Chinese UI (`general.language`).
 
 **Gate:** offscreen render check ✔ (`--screenshot`, `scripts/app-check.sh`); hotkey → visible window < 30 ms — 18–35 ms to a painted window on the self-test's private desktop at 175 % (software Direct2D, warm), 65–110 ms for the first show; idle memory target met ✔ — 14–15 MB private bytes hidden and idle before the first use, 16–18 MB a few seconds after hiding once the wizard, image previews, drag out, a system preview handler and two language switches were used, < 50 MB right after use (`tests/hidden_selftest.rs`).

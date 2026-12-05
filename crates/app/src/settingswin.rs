@@ -18,7 +18,7 @@
 
 use crate::app;
 use crate::i18n::{S, t, tf};
-use crate::integrations::{self, Client, Dirs, Server, Status};
+use gy_integrate::{self as integrations, Client, Dirs, Outcome, Server, Status};
 use crate::util::{WStr, from_wide, hwnd_of, post};
 use gy_host::keys::Group;
 use serde_json::{Value, json};
@@ -29,7 +29,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -57,8 +56,11 @@ pub const ID_KEY_API: usize = 234;
 pub const ID_SECRET: usize = 235;
 pub const ID_SECRET_COPY: usize = 236;
 pub const ID_ENDPOINT: usize = 237;
-/// Per client `i`: status text `ID_CLIENT + 3i`, Connect `+1`, Remove `+2`.
-pub const ID_CLIENT: usize = 240;
+/// The list of AI apps (one row per `Client::ALL` entry) and the buttons
+/// acting on its selected row.
+pub const ID_CLIENTS: usize = 240;
+pub const ID_CLIENT_CONNECT: usize = 241;
+pub const ID_CLIENT_REMOVE: usize = 242;
 pub const ID_DATA: usize = 260;
 pub const ID_MESSAGE: usize = 261;
 pub const ID_CLOSE: usize = 262;
@@ -143,6 +145,15 @@ fn selected_row(list: HWND) -> Option<usize> {
     (i >= 0).then_some(i as usize)
 }
 
+fn select_row(list: HWND, i: usize) {
+    let flags = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+    let item = LVITEMW { stateMask: flags, state: flags, ..Default::default() };
+    // SAFETY: plain list-view update with a local item.
+    unsafe {
+        SendMessageW(list, LVM_SETITEMSTATE, WPARAM(i), LPARAM(&item as *const _ as isize));
+    }
+}
+
 fn fill_list(list: HWND, rows: &[Vec<String>]) {
     // SAFETY: list-view updates; every string buffer outlives its call.
     unsafe {
@@ -205,13 +216,11 @@ impl State {
         let rows: Vec<Vec<String>> = d.keys.iter().map(|(g, n, h, c)| vec![g.to_uppercase(), n.clone(), format!("{h}…"), c.clone()]).collect();
         fill_list(self.ctl(ID_KEYS), &rows);
         set_text(self.ctl(ID_ENDPOINT), &tf(S::Endpoint, &[&d.endpoint, &integrations::mcp_url(&d.endpoint)]));
-        for (i, st) in d.clients.iter().enumerate() {
-            set_text(self.ctl(ID_CLIENT + 3 * i), &st.describe());
-            // SAFETY: plain control state updates.
-            unsafe {
-                let _ = EnableWindow(self.ctl(ID_CLIENT + 3 * i + 1), *st != Status::AppMissing && *st != Status::Foreign);
-                let _ = EnableWindow(self.ctl(ID_CLIENT + 3 * i + 2), *st == Status::Connected);
-            }
+        let selected = selected_row(self.ctl(ID_CLIENTS));
+        let rows: Vec<Vec<String>> = Client::ALL.iter().zip(&d.clients).map(|(c, st)| vec![c.label().to_string(), describe(st)]).collect();
+        fill_list(self.ctl(ID_CLIENTS), &rows);
+        if let Some(i) = selected {
+            select_row(self.ctl(ID_CLIENTS), i);
         }
         self.data = d;
         self.filling = false;
@@ -252,7 +261,7 @@ fn load(e: &std::sync::Arc<gy_host::Engine>) -> Data {
         sharing: e.settings.str("general.data_sharing_control"),
         keys,
         endpoint: e.api_endpoint(),
-        clients: Client::ALL.iter().map(|c| c.config_path(&dirs).map_or(Status::AppMissing, |p| integrations::status(*c, &p))).collect(),
+        clients: Client::ALL.iter().map(|c| integrations::status(*c, &dirs)).collect(),
     }
 }
 
@@ -277,16 +286,31 @@ fn after(msg: String) {
     refresh();
 }
 
+/// A client's state in the UI's language.
+fn describe(st: &Status) -> String {
+    match st {
+        Status::AppMissing => t(S::ClientMissing).into(),
+        Status::NotConnected => t(S::ClientNotConnected).into(),
+        Status::Connected => t(S::ClientConnected).into(),
+        Status::Foreign => t(S::ClientForeign).into(),
+        Status::Unreadable(e) => tf(S::ClientUnreadable, &[e]),
+        Status::ByLink => t(S::ClientByLink).into(),
+    }
+}
+
 fn connect(i: usize) {
     let client = Client::ALL[i];
     with(|s| s.message(&tf(S::MsgConnecting, &[&client.label()])));
     app::engine_op(
         move |e| -> Result<String, String> {
-            let path = client.config_path(&Dirs::from_env()).ok_or(t(S::MsgConfigUnknown))?;
-            match integrations::status(client, &path) {
+            let dirs = Dirs::from_env();
+            match integrations::status(client, &dirs) {
                 Status::AppMissing => return Err(tf(S::MsgAppMissing, &[&client.label()])),
                 Status::Foreign => return Err(tf(S::MsgForeignEntry, &[&client.label()])),
-                Status::Unreadable(err) => return Err(tf(S::MsgCannotRead, &[&path.display(), &err])),
+                Status::Unreadable(err) => {
+                    let path = client.config_path(&dirs).map(|p| p.display().to_string()).unwrap_or_default();
+                    return Err(tf(S::MsgCannotRead, &[&path, &err]));
+                }
                 _ => {}
             }
             let exe = gy_exe();
@@ -301,11 +325,17 @@ fn connect(i: usize) {
                 key,
                 gy_home: std::env::var("GY_HOME").ok().filter(|v| !v.is_empty()),
             };
-            if let Err(err) = integrations::connect(client, &path, &server) {
-                let _ = e.keys.remove(Group::Mcp, client.id());
-                return Err(err);
+            match integrations::connect(client, &dirs, &server) {
+                Ok(Outcome::Written(_)) => Ok(tf(S::MsgConnected, &[&client.label(), &client.id()])),
+                Ok(Outcome::OpenLink(link)) => {
+                    crate::actions::open(&link);
+                    Ok(tf(S::MsgLinkOpened, &[&client.label()]))
+                }
+                Err(err) => {
+                    let _ = e.keys.remove(Group::Mcp, client.id());
+                    Err(err)
+                }
             }
-            Ok(tf(S::MsgConnected, &[&client.label(), &client.id()]))
         },
         |r| after(r.unwrap_or_else(|e| tf(S::MsgNotConnected, &[&e]))),
     );
@@ -315,8 +345,7 @@ fn disconnect(i: usize) {
     let client = Client::ALL[i];
     app::engine_op(
         move |e| -> Result<String, String> {
-            let path = client.config_path(&Dirs::from_env()).ok_or(t(S::MsgConfigUnknown))?;
-            let removed = integrations::disconnect(client, &path)?;
+            let removed = integrations::disconnect(client, &Dirs::from_env())?;
             let _ = e.keys.remove(Group::Mcp, client.id());
             Ok(if removed { tf(S::MsgServerRemoved, &[&client.label()]) } else { tf(S::MsgNoServer, &[&client.label()]) })
         },
@@ -462,13 +491,12 @@ fn on_command(hwnd: HWND, id: usize, code: u32) {
         }
         ID_DATA => app::open_data_folder(),
         ID_CLOSE => close(),
-        _ if (ID_CLIENT..ID_CLIENT + 9).contains(&id) => {
-            let (i, which) = ((id - ID_CLIENT) / 3, (id - ID_CLIENT) % 3);
-            match which {
-                1 => connect(i),
-                2 => disconnect(i),
-                _ => {}
-            }
+        ID_CLIENT_CONNECT | ID_CLIENT_REMOVE => {
+            let Some(i) = selected_row(ctl(ID_CLIENTS)).filter(|&i| i < Client::ALL.len()) else {
+                with(|s| s.message(t(S::MsgSelectApp)));
+                return;
+            };
+            if id == ID_CLIENT_CONNECT { connect(i) } else { disconnect(i) }
         }
         _ => {}
     }
@@ -658,13 +686,10 @@ fn create() -> windows::core::Result<()> {
         add(button, t(S::BtnCopy), push, 508, 531, 128, 26, ID_SECRET_COPY, false);
 
         add(stat, t(S::SecConnect), 0, 16, 568, 300, 20, 0, true);
-        for (i, c) in Client::ALL.iter().enumerate() {
-            let y = 592 + i as i32 * 28;
-            add(stat, c.label(), 0, 16, y + 4, 120, 20, 0, false);
-            add(stat, "…", 0, 140, y + 4, 356, 20, ID_CLIENT + 3 * i, false);
-            add(button, t(S::BtnConnect), push, 508, y, 62, 26, ID_CLIENT + 3 * i + 1, false);
-            add(button, t(S::BtnRemove), push, 574, y, 62, 26, ID_CLIENT + 3 * i + 2, false);
-        }
+        let apps = add(WC_LISTVIEWW, "", lv_style, 16, 590, 480, 88, ID_CLIENTS, false);
+        add_columns(apps, &[(t(S::ColApp), 150), (t(S::ColState), 300)], scale);
+        add(button, t(S::BtnConnect), push, 508, 590, 128, 26, ID_CLIENT_CONNECT, false);
+        add(button, t(S::BtnRemove), push, 508, 620, 128, 26, ID_CLIENT_REMOVE, false);
 
         add(button, t(S::BtnDataFolder), push, 16, 686, 140, 28, ID_DATA, false);
         add(stat, "", 0, 164, 688, 380, 34, ID_MESSAGE, false);
@@ -703,6 +728,13 @@ pub fn hwnd() -> Option<HWND> {
 }
 
 /// The data on display (self-test).
+/// Select the row of an AI app in the list (self-test).
+pub fn select_client(client: Client) {
+    if let (Some(list), Some(i)) = (control(ID_CLIENTS), Client::ALL.iter().position(|c| *c == client)) {
+        select_row(list, i);
+    }
+}
+
 pub fn data() -> Option<Data> {
     with(|s| s.data.clone())
 }

@@ -101,22 +101,24 @@ handler the pane says so and keeps the text.
   time* an API or MCP client wants documents; see *Data sharing* below).
 - **API and MCP keys**: create a key (shown once, with *Copy*), list and
   remove keys; the REST and MCP addresses.
-- **Connect AI apps**: writes the gety-reimpl MCP server into
-  - Claude Desktop — `%APPDATA%\Claude\claude_desktop_config.json`,
-    `mcpServers.gety` running `gy.exe mcp-proxy --key …` (stdio bridge;
-    `gy.exe` must sit next to `gety-reimpl.exe`);
-  - Cursor — `%USERPROFILE%\.cursor\mcp.json`, `mcpServers.gety` with the
-    HTTP MCP `url` and an `Authorization` header;
-  - VS Code — `%APPDATA%\Code\User\mcp.json`, `servers.gety` with
-    `type: http`, `url` and `headers`.
+- **Connect AI apps**: a list of the supported apps and their state;
+  *Connect* / *Remove* act on the selected one (the same as `gy mcp
+  connect|disconnect <app>`, through the shared `gy-integrate` crate):
+  Claude Desktop (`mcpServers.gety` running `gy.exe mcp-proxy --key …`;
+  `gy.exe` must sit next to `gety-reimpl.exe`), Codex (`[mcp_servers.gety]`
+  in `config.toml`), Cursor, VS Code, OpenCode, Windsurf, Antigravity,
+  Gemini CLI, GitHub Copilot CLI (HTTP entries with an `Authorization`
+  header, in each app's own format and file) and LM Studio (its import
+  link is opened; confirm there).
 
-  Each connection gets its own MCP key (named after the app). The files are
-  edited in place: other entries and settings keep their values and order,
-  the write is atomic, and our entry carries `"_managedBy": "gety-reimpl"`.
-  A `gety` entry without that mark is the user's and is never overwritten
-  or removed; nothing is created for an app that is not installed. VS
-  Code's comments are dropped when the file is rewritten. Restart the app
-  after connecting.
+  Each connection gets its own MCP key (named after the app), replaced on
+  reconnect and revoked on removal. Files are edited in place: other
+  entries and settings keep their values and order (TOML files keep every
+  other line as written), the write is atomic, and our entry carries a
+  `gety-reimpl` marker. A `gety` entry without it is the user's and is
+  never overwritten or removed; nothing is created for an app that is not
+  installed. JSONC comments are dropped when such a file is rewritten.
+  Restart the app after connecting.
 
 ### Files and environment
 

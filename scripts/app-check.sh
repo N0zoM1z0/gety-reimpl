@@ -34,7 +34,11 @@ if [[ "${MODE}" != "--selftest-only" ]]; then
   python3 -I tools/app/shot_profile.py "${SHOT_WSL}" "${SHOT_WIN}" "${OUT}/fixture-search.json"
   shot() {
     local name="$1"; shift
-    WSLENV=GY_HOME GY_HOME="${SHOT_WIN}\\home" "${EXE}" --screenshot "$(wslpath -w "${OUT}")\\${name}.png" "$@" </dev/null
+    # English unless a shot asks otherwise (the app follows the Windows
+    # display language by default).
+    local lang=(--lang en)
+    [[ " $* " == *" --lang "* ]] && lang=()
+    WSLENV=GY_HOME GY_HOME="${SHOT_WIN}\\home" "${EXE}" --screenshot "$(wslpath -w "${OUT}")\\${name}.png" "${lang[@]}" "$@" </dev/null
   }
   FIXTURE="$(wslpath -w "${OUT}/fixture-search.json")"
   shot search-light --query "budget report"
@@ -44,6 +48,9 @@ if [[ "${MODE}" != "--selftest-only" ]]; then
   shot search-filter-md --query "recipe" --type Markdown --dark
   shot search-fixture --query "quarterly budget" --results "${FIXTURE}" --select 0
   shot search-fixture-dark --query "quarterly budget" --results "${FIXTURE}" --select 2 --dark
+  shot search-zh --query "budget report" --lang zh-CN
+  shot wizard --wizard
+  shot wizard-zh --wizard --lang zh-CN
 fi
 
 if [[ "${MODE}" != "--shots-only" ]]; then

@@ -200,6 +200,7 @@ dependencies = [
  "gy-catalog",
  "gy-core",
  "gy-host",
+ "gy-integrate",
  "gy-runtime",
  "serde_json",
  "windows",

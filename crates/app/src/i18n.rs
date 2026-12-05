@@ -328,12 +328,16 @@ strings! {
     MsgServerRemoved => "Removed the gety server from {0}.", "已从 {0} 移除 gety 服务器。";
     MsgNoServer => "{0} had no gety server.", "{0} 没有 gety 服务器。";
     MsgNotRemoved => "Not removed: {0}", "未移除：{0}";
-    MsgConfigUnknown => "the configuration folder is unknown", "配置文件夹未知";
     ClientMissing => "not installed", "未安装";
     ClientNotConnected => "not connected", "未连接";
     ClientConnected => "connected", "已连接";
     ClientForeign => "has a \u{201C}gety\u{201D} entry not written by gety-reimpl (left alone)", "已有并非由 gety-reimpl 写入的\u{201C}gety\u{201D}条目（保持不变）";
     ClientUnreadable => "configuration unreadable: {0}", "配置无法读取：{0}";
+    ClientByLink => "added through a link the app opens", "通过应用打开的链接添加";
+    MsgLinkOpened => "Opened {0}'s import link; confirm the gety server there.", "已打开 {0} 的导入链接；请在其中确认 gety 服务器。";
+    MsgSelectApp => "Select an app first.", "请先选择一个应用。";
+    ColApp => "App", "应用";
+    ColState => "State", "状态";
 
     // ---- scope wizard
     WizardTitle => "gety-reimpl \u{2014} choose what to index", "gety-reimpl \u{2014} 选择要索引的内容";

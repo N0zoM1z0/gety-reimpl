@@ -20,7 +20,8 @@ use crate::scope::{self, Candidate, Kind};
 use crate::searchwin::{self, KEY_CTRL, KEY_SHIFT, WM_SW_KEY};
 use crate::settingswin as st;
 use crate::util::{self, WStr, post, pump_for, pump_until};
-use crate::{actions, imaging, integrations, syspreview, tray, wizard};
+use crate::{actions, imaging, syspreview, tray, wizard};
+use gy_integrate as integrations;
 use gy_host::Paths;
 use gy_host::keys::Group;
 use std::fmt::Write as _;
@@ -890,8 +891,17 @@ fn settings(engine: &Arc<gy_host::Engine>, r: &mut Report, capture_to: Option<St
     let dirs = integrations::Dirs::from_env();
     let cursor = integrations::Client::Cursor.config_path(&dirs);
     let d = st::data().unwrap_or_default();
-    r.check("settings: client states", d.clients.first() == Some(&integrations::Status::AppMissing) && d.clients.get(2) == Some(&integrations::Status::Foreign), format!("{:?}", d.clients));
-    command(st::ID_CLIENT + 3 + 1);
+    let state_of = |c: integrations::Client| integrations::Client::ALL.iter().position(|x| *x == c).and_then(|i| d.clients.get(i));
+    r.check(
+        "settings: client states",
+        d.clients.len() == integrations::Client::ALL.len()
+            && state_of(integrations::Client::ClaudeDesktop) == Some(&integrations::Status::AppMissing)
+            && state_of(integrations::Client::VsCode) == Some(&integrations::Status::Foreign)
+            && state_of(integrations::Client::LmStudio) == Some(&integrations::Status::ByLink),
+        format!("{:?}", d.clients),
+    );
+    st::select_client(integrations::Client::Cursor);
+    command(st::ID_CLIENT_CONNECT);
     let cursor_entry = || -> Option<serde_json::Value> {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(cursor.as_ref()?).ok()?).ok()?;
         v["mcpServers"].get("gety").cloned()
@@ -908,11 +918,13 @@ fn settings(engine: &Arc<gy_host::Engine>, r: &mut Report, capture_to: Option<St
     );
     let vscode = integrations::Client::VsCode.config_path(&dirs);
     let before = vscode.as_ref().and_then(|p| std::fs::read(p).ok());
-    command(st::ID_CLIENT + 6 + 1);
+    st::select_client(integrations::Client::VsCode);
+    command(st::ID_CLIENT_CONNECT);
     pump_for(Duration::from_millis(800));
     let after = vscode.as_ref().and_then(|p| std::fs::read(p).ok());
     r.check("connect VS Code leaves the user's own entry alone", before.is_some() && before == after, "the file changed");
-    command(st::ID_CLIENT + 3 + 2);
+    st::select_client(integrations::Client::Cursor);
+    command(st::ID_CLIENT_REMOVE);
     pump_until(WAIT, || cursor_entry().is_none());
     r.check("remove Cursor entry and its key", cursor_entry().is_none() && !engine.keys.list(Group::Mcp).iter().any(|k| k.name == "cursor"), "entry or key left");
     r.info(format!("settings message: {}", st::control_text(st::ID_MESSAGE)));
