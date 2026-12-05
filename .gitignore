@@ -1,0 +1,49 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Local build outputs, benchmark runs, scratch corpora
+/build/
+/artifacts/local/
+
+# Never commit vendor binaries or anything derived byte-for-byte from them
+*.exe
+*.dll
+*.pdb
+*.sys
+*.bin
+*.msi
+*.onnx
+*.onnx.data
+*.safetensors
+
+# Reverse-engineering caches: raw strings, extracted assets, decompiler
+# output, analyzer databases, copies of a reference profile
+/re-cache/
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+
+# User data from a real Gety profile (settings, databases, logs, models)
+gety_settings.json
+gety_data_v*.db
+gety_data_v*.db-*
+*.app.log
+host.json
+host.lock
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

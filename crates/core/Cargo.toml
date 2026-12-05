@@ -1,0 +1,11 @@
+[package]
+name = "gy-core"
+description = "Shared domain types for gety-reimpl: document ids, document types, match strategies and errors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
