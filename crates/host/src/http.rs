@@ -10,6 +10,7 @@
 //! GET      /api/v1/workspaces                     saved searches
 //! GET      /api/v1/status                         host status
 //! POST     /mcp                                   MCP (streamable HTTP, JSON responses)
+//! GET      /                                      the web UI (a single page using the REST API)
 //! ```
 //!
 //! Connections are kept alive; requests are parsed strictly (bounded
@@ -210,7 +211,17 @@ fn rpc_response(v: Value) -> Response {
     Response::json(status, &json!({"error": {"code": v["error"]["kind"].as_str().unwrap_or("internal_error").to_uppercase(), "message": v["error"]["message"]}}))
 }
 
+/// The web UI: one self-contained page; it asks for an API key and uses
+/// the REST API, so it carries no privileges of its own.
+const WEB_UI: &str = include_str!("web/index.html");
+
 fn route(engine: &Engine, req: &Request) -> Response {
+    if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        let mut r = Response { status: 200, content_type: "text/html; charset=utf-8".into(), body: WEB_UI.as_bytes().to_vec(), headers: Vec::new() };
+        r.headers.push(("Content-Security-Policy".into(), "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'".into()));
+        r.headers.push(("X-Frame-Options".into(), "DENY".into()));
+        return r;
+    }
     let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
     if segs.first() == Some(&"mcp") {
         if auth(engine, req) != Some(Group::Mcp) {

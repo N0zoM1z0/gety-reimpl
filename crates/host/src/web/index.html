@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gety-reimpl</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1c1c1e; --muted: #6e6e73; --bg: #fff; --line: #e5e5ea; --hl: #ffe58a; --accent: #2f6fde; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #f2f2f7; --muted: #98989f; --bg: #1c1c1e; --line: #38383a; --hl: #7a6200; --accent: #6ea3ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  header { position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--line); padding: 14px 20px; display: flex; gap: 10px; align-items: center; }
+  header input[type=search] { flex: 1; font-size: 17px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; }
+  select, button { font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); min-height: calc(100vh - 66px); }
+  #results { border-right: 1px solid var(--line); overflow: auto; }
+  .hit { padding: 12px 20px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .hit.sel { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .title { font-weight: 600; }
+  .path, .meta { color: var(--muted); font-size: 13px; word-break: break-all; }
+  .snip { margin-top: 4px; font-size: 14px; }
+  mark { background: var(--hl); color: inherit; border-radius: 2px; }
+  .badge { font-size: 11px; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-left: 6px; color: var(--muted); }
+  #preview { padding: 16px 22px; overflow: auto; white-space: pre-wrap; font-size: 14px; }
+  #status { color: var(--muted); font-size: 13px; padding: 8px 20px; }
+  #login { max-width: 420px; margin: 15vh auto; display: grid; gap: 10px; }
+  #login input { padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; }
+</style>
+</head>
+<body>
+<div id="login" hidden>
+  <h2>gety-reimpl</h2>
+  <p>Enter an API key (create one with <code>gy api add web</code>).</p>
+  <input id="key" type="password" placeholder="gy_api_…" autocomplete="off">
+  <button id="save">Continue</button>
+</div>
+<div id="app" hidden>
+  <header>
+    <input id="q" type="search" placeholder="Search your documents" autofocus>
+    <select id="type">
+      <option value="">All types</option><option value="pdf">PDF</option><option value="docx,doc">Word</option>
+      <option value="xlsx,xls">Excel</option><option value="pptx,ppt">PowerPoint</option><option value="md">Markdown</option>
+      <option value="txt">Text</option><option value="html,htm">HTML</option>
+    </select>
+    <select id="time"><option value="">Any time</option><option value="7">7 days</option><option value="30">30 days</option><option value="365">This year</option></select>
+    <button id="logout" title="Forget the key">⎋</button>
+  </header>
+  <div id="status"></div>
+  <main><div id="results"></div><div id="preview"></div></main>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let key = localStorage.getItem("gy-key") || "";
+let seq = 0, timer = 0, hits = [], current = -1;
+
+function api(path) {
+  return fetch("/api/v1" + path, { headers: { Authorization: "Bearer " + key } }).then(async (r) => {
+    if (r.status === 401) { localStorage.removeItem("gy-key"); key = ""; show(); throw new Error("unauthorized"); }
+    return r.json();
+  });
+}
+function show() { $("login").hidden = !!key; $("app").hidden = !key; if (key) $("q").focus(); }
+function esc(s) { return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+// Highlight ranges are UTF-16 offsets, which is what JavaScript strings index.
+function marked(t) {
+  let out = "", at = 0;
+  for (const h of (t.highlights || [])) {
+    const r = h.utf16_range;
+    out += esc(t.text.slice(at, r.start)) + "<mark>" + esc(t.text.slice(r.start, r.end)) + "</mark>";
+    at = r.end;
+  }
+  return out + esc(t.text.slice(at));
+}
+function search() {
+  const q = $("q").value.trim(), my = ++seq;
+  if (!q) { $("results").innerHTML = ""; $("status").textContent = ""; return; }
+  const p = new URLSearchParams({ query: q, limit: "50" });
+  if ($("type").value) p.set("ext", $("type").value);
+  if ($("time").value) p.set("update_time_from", new Date(Date.now() - $("time").value * 864e5).toISOString().slice(0, 10));
+  const t0 = performance.now();
+  api("/search?" + p).then((r) => {
+    if (my !== seq) return;
+    hits = r.results || [];
+    $("status").textContent = `${r.total_count} results · ${Math.round(performance.now() - t0)} ms` + (r.semantic_status === "not_ready" ? " · semantic search getting ready" : "");
+    $("results").innerHTML = hits.map((h, i) => {
+      const s = h.matched_strategies, badges = [s & 1 && "title", s & 2 && "content", s & 4 && "semantic"].filter(Boolean).map((b) => `<span class="badge">${b}</span>`).join("");
+      const snips = (h.snippets || []).map((x) => `<div class="snip">… ${marked(x.highlighted_text)} …</div>`).join("");
+      const link = h.meta_info && h.meta_info.doc_link ? h.meta_info.doc_link.data : "";
+      return `<div class="hit" data-i="${i}"><div class="title">${marked(h.title)}${badges}</div><div class="path">${esc(link || "")}</div><div class="meta">${esc(h.update_time || "")}</div>${snips}</div>`;
+    }).join("");
+    select(hits.length ? 0 : -1);
+  }).catch(() => {});
+}
+function select(i) {
+  current = i;
+  document.querySelectorAll(".hit").forEach((el) => el.classList.toggle("sel", +el.dataset.i === i));
+  if (i < 0) { $("preview").textContent = ""; return; }
+  const h = hits[i];
+  api(`/connectors/${encodeURIComponent(h.connector_id)}/docs/${encodeURIComponent(h.doc_id)}`).then((d) => {
+    if (current !== i) return;
+    const terms = $("q").value.trim().split(/\s+/).filter((w) => w.length > 1).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const text = esc(d.content || "");
+    $("preview").innerHTML = `<div class="title">${esc(d.title || "")}</div><div class="path">${esc(d.path || d.url || "")}</div><hr>` +
+      (terms.length ? text.replace(new RegExp("(" + terms.join("|") + ")", "gi"), "<mark>$1</mark>") : text);
+    const m = $("preview").querySelector("mark");
+    if (m) m.scrollIntoView({ block: "center" });
+  }).catch(() => {});
+}
+$("save").onclick = () => { key = $("key").value.trim(); localStorage.setItem("gy-key", key); show(); };
+$("key").onkeydown = (e) => { if (e.key === "Enter") $("save").click(); };
+$("logout").onclick = () => { localStorage.removeItem("gy-key"); key = ""; show(); };
+$("q").oninput = () => { clearTimeout(timer); timer = setTimeout(search, 120); };
+$("type").onchange = $("time").onchange = search;
+$("results").onclick = (e) => { const el = e.target.closest(".hit"); if (el) select(+el.dataset.i); };
+document.onkeydown = (e) => {
+  if (e.key === "ArrowDown" && current < hits.length - 1) { select(current + 1); e.preventDefault(); }
+  if (e.key === "ArrowUp" && current > 0) { select(current - 1); e.preventDefault(); }
+};
+show();
+</script>
+</body>
+</html>
