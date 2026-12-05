@@ -183,9 +183,21 @@ all taps in up to 12 AVX2 registers (0.71 → 0.25 ms per layer; the
 detector's 3×3 depthwise layers gain 1.4–1.9×). The final softmax over
 18 385 classes is skipped (`Options::output_logits`): greedy CTC takes
 the arg-max of the logits and computes `1 / Σ exp(x − max)` only for the
-steps it keeps, with identical text and scores. `GY_INFER_PROFILE=1` now
-shows convolutions at ~61 % (mostly 1×1, at ONNX Runtime's speed),
+steps it keeps, with identical text and scores. `GY_INFER_PROFILE=1` then
+showed convolutions at ~61 % (mostly 1×1, at ONNX Runtime's speed),
 element-wise steps at ~22 % and the 120 → 18 385 projection at ~10 %.
+
+The element-wise steps (later on 2026-12-05): the exporter writes each
+convolution's bias as a separate broadcast `Add`, which kept the
+following chain (learnable affine, HardSwish, affine) out of the
+convolution's epilogue. The planner now folds such an `Add` into the
+bias and the scalar affine before the activation into the weights (as
+batch norms are folded), so every block is one convolution with a
+two-step epilogue: no stand-alone element-wise steps remain. A/B on one
+thread, minimum of 30 runs, three interleaved rounds under load: 34.8–
+37.7 → 29.5–34.9 ms per 48×320 crop (about 10–15 %); text and boxes
+unchanged on every case, two scores differ in the fifth decimal.
+`GY_INFER_PROFILE=steps` lists every step in order.
 
 ## Limitations
 

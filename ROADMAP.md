@@ -99,11 +99,11 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
   three-term content weights the BM25 probe does not pin down
   (`tools/oracle/probe_bm25.py`, 11/13 lists). Needs more probes with
   fresh oracle profiles.
-- **OCR speed** (1080p screenshot 1.5 s on one thread, 1.0 s on two;
-  both OCR models now at or above ONNX Runtime's speed, `docs/ocr.md`).
-  Further gains in `gy-infer`: element-wise chains (~22 % of a
-  recognition run) fused into the preceding convolutions, the 1×1
-  convolution GEMMs (~60 %), the 120 → 18 385 projection (~10 %).
+- **OCR speed** (1080p screenshot 1.5 s on one thread, 1.0 s on two
+  before the element-wise fusion, which took another 10–15 % off a
+  recognition run; both OCR models at or above ONNX Runtime's speed,
+  `docs/ocr.md`). What is left is mostly the 1×1 convolution GEMMs and
+  the 120 → 18 385 projection (~10 %).
 - **NTFS hard links**: the index keeps one name per MFT record, so the
   other links of a hard-linked file are missing (on C: all 3 404 files
   under Program Files the MFT index lacked were extra links of WinSxS

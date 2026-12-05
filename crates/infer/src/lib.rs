@@ -73,7 +73,8 @@
 //! element-wise ops) through a lightweight fork-join protocol. `Model` is
 //! `Sync`: several threads may call `run` concurrently.
 //!
-//! Set `GY_INFER_PROFILE=1` to print per-operator timings of every run, and
+//! Set `GY_INFER_PROFILE=1` to print per-operator timings of every run
+//! (`GY_INFER_PROFILE=steps` also lists every step in order), and
 //! `GY_INFER_ISA=scalar|avx2` to cap the kernel instruction set.
 
 mod error;

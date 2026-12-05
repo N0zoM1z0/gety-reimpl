@@ -284,6 +284,8 @@ impl Graph {
         self.scalar_ops_to_pointwise();
         self.merge_pointwise();
         self.fold_batch_norm()?;
+        self.fuse_conv_bias();
+        self.fold_affine_into_conv();
         self.fuse_matmul_bias();
         self.fuse_pointwise_into_producer();
         Ok(())
@@ -666,6 +668,123 @@ impl Graph {
                 return self.id(&cand).expect("non-empty name");
             }
             k += 1;
+        }
+    }
+
+    /// `Conv(x, W[, b]) → Add(·, c)` with a constant `c` holding one value
+    /// per output channel, broadcast over the rest (`[1, C, 1, 1]` or
+    /// `[C, 1, 1]` for a 2-D convolution) → the convolution with bias
+    /// `b + c`. Exporters write a convolution's bias this way (PP-OCR); the
+    /// element-wise chain after it can then join the convolution's
+    /// epilogue.
+    fn fuse_conv_bias(&mut self) {
+        self.index();
+        for i in 0..self.nodes.len() {
+            let Some(n) = &self.nodes[i] else { continue };
+            let Op::Conv(conv) = &n.op else { continue };
+            if conv.weights.is_some() || !conv.post.is_empty() {
+                continue;
+            }
+            let Some(w) = n.inputs.get(1).copied().flatten().and_then(|w| self.consts.get(&w)) else { continue };
+            let (cout, wrank) = (w.shape.first().copied().unwrap_or(0), w.rank());
+            let old_b: Option<Vec<f32>> = match n.inputs.get(2).copied().flatten() {
+                Some(bv) => match self.consts.get(&bv).and_then(|c| c.f32().ok()) {
+                    Some(b) => Some(b.to_vec()),
+                    None => continue, // a computed bias: leave it alone
+                },
+                None => None,
+            };
+            let Some(co) = self.out0(i) else { continue };
+            let Some(a) = self.sole_consumer(co) else { continue };
+            if !self.is_binary(a, BinOp::Add) {
+                continue;
+            }
+            let Some(c) = self.other_input(a, co).and_then(|c| self.consts.get(&c)) else { continue };
+            let per_channel = c.dt == DataType::F32
+                && c.numel() == cout
+                && cout > 0
+                && ((c.rank() == wrank && c.shape.get(1) == Some(&cout) && c.shape[0] == 1) || (c.rank() + 1 == wrank && c.shape[0] == cout))
+                && c.shape.iter().filter(|&&d| d != 1).count() <= 1;
+            if !per_channel {
+                continue;
+            }
+            let add = c.as_slice::<f32>();
+            let bias: Vec<f32> = match &old_b {
+                Some(b) => b.iter().zip(add).map(|(x, y)| x + y).collect(),
+                None => add.to_vec(),
+            };
+            let label = self.node(i).label.clone();
+            let bid = self.fresh(&format!("{label}::bias"));
+            self.consts.insert(bid, Val::from_slice(&[bias.len()], &bias));
+            let out = self.node(a).outputs[0];
+            let nn = self.nodes[i].as_mut().expect("live node");
+            nn.inputs.truncate(2);
+            nn.inputs.push(Some(bid));
+            nn.outputs[0] = out;
+            self.nodes[a] = None;
+            self.index();
+        }
+    }
+
+    /// Scalar `Mul(a)` / `Add(c)` steps right after a convolution (the
+    /// learnable affine of PP-LCNet blocks) fold into its weights and bias
+    /// (`W·a`, `b·a + c`), as batch norms do: two fewer passes per element.
+    fn fold_affine_into_conv(&mut self) {
+        self.index();
+        for i in 0..self.nodes.len() {
+            let Some(n) = &self.nodes[i] else { continue };
+            let Op::Conv(conv) = &n.op else { continue };
+            if conv.weights.is_some() || !conv.post.is_empty() {
+                continue;
+            }
+            let Some(wid) = n.inputs.get(1).copied().flatten() else { continue };
+            let Some(w) = self.consts.get(&wid).filter(|w| w.dt == DataType::F32 && w.rank() >= 3) else { continue };
+            let cout = w.shape[0];
+            let bias: Vec<f32> = match n.inputs.get(2).copied().flatten() {
+                Some(bv) => match self.consts.get(&bv).and_then(|c| c.f32().ok()).filter(|b| b.len() == cout) {
+                    Some(b) => b.to_vec(),
+                    None => continue,
+                },
+                None => vec![0.0; cout],
+            };
+            let Some(co) = self.out0(i) else { continue };
+            let Some(p) = self.sole_consumer(co) else { continue };
+            let Op::Pointwise { ops, min_rank } = &self.node(p).op else { continue };
+            let k = ops.iter().take_while(|o| matches!(o, EOp::Mul(_) | EOp::Add(_))).count();
+            if k == 0 || *min_rank > 1 {
+                continue;
+            }
+            let (lead, rest) = (ops[..k].to_vec(), ops[k..].to_vec());
+            let (mut nw, mut nb) = (w.as_slice::<f32>().to_vec(), bias);
+            let wshape = w.shape.clone();
+            for op in lead {
+                match op {
+                    EOp::Mul(a) => {
+                        nw.iter_mut().for_each(|v| *v *= a);
+                        nb.iter_mut().for_each(|v| *v *= a);
+                    }
+                    EOp::Add(c) => nb.iter_mut().for_each(|v| *v += c),
+                    _ => unreachable!("only Mul/Add were taken"),
+                }
+            }
+            let label = self.node(i).label.clone();
+            let nwid = self.fresh(&format!("{label}::affine_w"));
+            let nbid = self.fresh(&format!("{label}::affine_b"));
+            self.consts.insert(nwid, Val::from_slice(&wshape, &nw));
+            self.consts.insert(nbid, Val::from_slice(&[nb.len()], &nb));
+            let pout = self.node(p).outputs[0];
+            let conv_node = self.nodes[i].as_mut().expect("live node");
+            conv_node.inputs.truncate(1);
+            conv_node.inputs.push(Some(nwid));
+            conv_node.inputs.push(Some(nbid));
+            if rest.is_empty() {
+                // Nothing left of the point-wise step: the conv writes its output.
+                conv_node.outputs[0] = pout;
+                self.nodes[p] = None;
+            } else if let Some(Op::Pointwise { ops, .. }) = self.nodes[p].as_mut().map(|n| &mut n.op) {
+                *ops = rest;
+            }
+            self.index();
         }
     }
 

@@ -565,6 +565,12 @@ impl Model {
             for (name, (d, n)) in v {
                 eprintln!("  {name:<24} {:>9.3} ms  {n:>5} calls", d.as_secs_f64() * 1e3);
             }
+            if std::env::var_os("GY_INFER_PROFILE").is_some_and(|v| v == "steps") {
+                eprintln!("  steps in order:");
+                for (d, label, shape) in &slow {
+                    eprintln!("    {:>8.3} ms  {label} -> {shape:?}", d.as_secs_f64() * 1e3);
+                }
+            }
             slow.sort_by(|a, b| b.0.cmp(&a.0));
             eprintln!("  slowest steps:");
             for (d, label, shape) in slow.iter().take(12) {
