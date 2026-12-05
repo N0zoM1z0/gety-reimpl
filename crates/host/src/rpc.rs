@@ -209,7 +209,9 @@ impl Engine {
                 match self.keys.add(g, name, crate::now_rfc3339()) {
                     Ok(secret) => {
                         let ep = self.api_endpoint();
-                        let config = json!({"mcpServers": {"gety": {"type": "http", "url": format!("{ep}/mcp"), "headers": {"Authorization": format!("Bearer {secret}")}}}});
+                        let base = ep.trim_end_matches('/');
+                        let mcp = format!("{}/mcp", base.strip_suffix("/api/v1").unwrap_or(base));
+                        let config = json!({"mcpServers": {"gety": {"type": "http", "url": mcp, "headers": {"Authorization": format!("Bearer {secret}")}}}});
                         ok(json!({"name": name, "key": secret, "endpoint": ep, "mcp_servers_config": if g == Group::Mcp { config } else { Value::Null }}))
                     }
                     Err(e) => err("internal_error", e.to_string()),

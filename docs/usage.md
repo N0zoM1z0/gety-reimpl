@@ -134,6 +134,9 @@ gy index resume
 gy index boost [--stop]                 # full speed until done (AC power only)
 gy config list | get KEY | set KEY VALUE
 gy api add NAME | gy mcp add NAME       # keys for REST / MCP clients (shown once)
+gy mcp clients                          # AI apps found on this machine and whether they are connected
+gy mcp connect codex                    # create a key for the app and write its MCP entry (or print a link)
+gy mcp disconnect codex                 # remove our entry and the app's key
 gy mcp-proxy                            # stdio MCP bridge for clients that cannot speak HTTP
 gy stop
 ```
