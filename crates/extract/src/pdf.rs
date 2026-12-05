@@ -40,6 +40,20 @@ struct Api {
     count_chars: unsafe extern "system" fn(Handle) -> c_int,
     get_text: unsafe extern "system" fn(Handle, c_int, c_int, *mut c_ushort) -> c_int,
     meta_text: unsafe extern "system" fn(Handle, *const c_char, *mut c_void, c_ulong) -> c_ulong,
+    /// Page rendering (for OCR of scanned pages); `None` when the build
+    /// lacks it.
+    render: Option<RenderApi>,
+}
+
+struct RenderApi {
+    page_width: unsafe extern "system" fn(Handle) -> f32,
+    page_height: unsafe extern "system" fn(Handle) -> f32,
+    bitmap_create: unsafe extern "system" fn(c_int, c_int, c_int) -> Handle,
+    bitmap_fill: unsafe extern "system" fn(Handle, c_int, c_int, c_int, c_int, c_ulong) -> c_int,
+    render_page: unsafe extern "system" fn(Handle, Handle, c_int, c_int, c_int, c_int, c_int, c_int),
+    bitmap_buffer: unsafe extern "system" fn(Handle) -> *mut c_void,
+    bitmap_stride: unsafe extern "system" fn(Handle) -> c_int,
+    bitmap_destroy: unsafe extern "system" fn(Handle),
 }
 
 /// The loaded library; `None` until a load succeeds. Holding the lock is
@@ -104,6 +118,19 @@ fn load(path: &std::path::Path) -> std::result::Result<Api, libloading::Error> {
             count_chars: *lib.get(b"FPDFText_CountChars\0")?,
             get_text: *lib.get(b"FPDFText_GetText\0")?,
             meta_text: *lib.get(b"FPDF_GetMetaText\0")?,
+            render: (|| -> std::result::Result<RenderApi, libloading::Error> {
+                Ok(RenderApi {
+                    page_width: *lib.get(b"FPDF_GetPageWidthF\0")?,
+                    page_height: *lib.get(b"FPDF_GetPageHeightF\0")?,
+                    bitmap_create: *lib.get(b"FPDFBitmap_Create\0")?,
+                    bitmap_fill: *lib.get(b"FPDFBitmap_FillRect\0")?,
+                    render_page: *lib.get(b"FPDF_RenderPageBitmap\0")?,
+                    bitmap_buffer: *lib.get(b"FPDFBitmap_GetBuffer\0")?,
+                    bitmap_stride: *lib.get(b"FPDFBitmap_GetStride\0")?,
+                    bitmap_destroy: *lib.get(b"FPDFBitmap_Destroy\0")?,
+                })
+            })()
+            .ok(),
             _lib: lib,
         };
         init();
@@ -254,6 +281,118 @@ fn page_text(api: &Api, doc: Handle, index: c_int) -> String {
         out.push('\n');
     }
     out.trim_end().to_owned()
+}
+
+/// An RGB rendering of one PDF page.
+#[derive(Clone, Debug)]
+pub struct PageImage {
+    /// 1-based page number.
+    pub page: u32,
+    pub width: u32,
+    pub height: u32,
+    /// `width * height * 3` bytes, rows top to bottom.
+    pub rgb: Vec<u8>,
+}
+
+/// Open the PDF at `path` and run `f` with the library and the document,
+/// holding the PDFium lock.
+fn with_document<T>(path: &std::path::Path, opts: &Options, f: impl FnOnce(&'static Api, Handle) -> Result<T>) -> Result<T> {
+    let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+    let len = r.seek(SeekFrom::End(0))?;
+    r.seek(SeekFrom::Start(0))?;
+    if len > u64::from(u32::MAX) && std::mem::size_of::<c_ulong>() < 8 {
+        return Err(Error::TooLarge("PDF larger than 4 GiB".into()));
+    }
+    let mut guard = PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+    let api = ensure_loaded(&mut guard, opts)?;
+    let mut src = Source { reader: &mut r };
+    let mut access = FileAccess { file_len: len as c_ulong, get_block: Some(get_block), param: (&mut src as *mut Source<'_>).cast() };
+    // SAFETY: `access` and `src` outlive the document, which `DocGuard`
+    // closes before they go out of scope; no password.
+    let doc = unsafe { (api.load_custom)(&mut access, std::ptr::null()) };
+    if doc.is_null() {
+        // SAFETY: plain query of the thread's last error.
+        let code = unsafe { (api.last_error)() };
+        return Err(match code {
+            4 | 5 => Error::Encrypted,
+            _ => Error::Malformed(format!("PDFium could not open the document (error {code})")),
+        });
+    }
+    let doc = DocGuard { api, doc };
+    f(api, doc.doc)
+}
+
+/// 1-based numbers of the pages whose text layer has fewer than
+/// `min_chars` non-blank characters (scanned pages), at most `max_pages`.
+pub fn textless_pages(path: &std::path::Path, opts: &Options, min_chars: usize, max_pages: usize) -> Result<Vec<u32>> {
+    with_document(path, opts, |api, doc| {
+        // SAFETY: `doc` is an open document.
+        let n = unsafe { (api.page_count)(doc) }.max(0);
+        let mut out = Vec::new();
+        for i in 0..n {
+            if out.len() >= max_pages {
+                break;
+            }
+            if page_text(api, doc, i).chars().filter(|c| !c.is_whitespace()).count() < min_chars {
+                out.push(i as u32 + 1);
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Render page `page` (1-based) of the PDF at `path` at `dpi`, the longer
+/// side capped at `max_side` pixels, white background.
+pub fn render_page(path: &std::path::Path, opts: &Options, page: u32, dpi: f32, max_side: u32) -> Result<PageImage> {
+    with_document(path, opts, |api, doc| {
+        let r = api.render.as_ref().ok_or_else(|| Error::Unsupported("this PDFium build cannot render pages".into()))?;
+        // SAFETY: `doc` is open; an out-of-range index returns null.
+        let pg = unsafe { (api.load_page)(doc, page as c_int - 1) };
+        if pg.is_null() {
+            return Err(Error::Malformed(format!("no page {page}")));
+        }
+        // SAFETY: `pg` is a loaded page.
+        let (wpt, hpt) = unsafe { ((r.page_width)(pg), (r.page_height)(pg)) };
+        let mut scale = dpi / 72.0;
+        let long = wpt.max(hpt).max(1.0) * scale;
+        if long > max_side as f32 {
+            scale *= max_side as f32 / long;
+        }
+        let (w, h) = (((wpt * scale).round() as c_int).max(1), ((hpt * scale).round() as c_int).max(1));
+        // SAFETY: a w x h BGRx bitmap owned here and destroyed below.
+        let bmp = unsafe { (r.bitmap_create)(w, h, 0) };
+        if bmp.is_null() {
+            // SAFETY: closed once.
+            unsafe { (api.close_page)(pg) };
+            return Err(Error::TooLarge(format!("cannot allocate a {w}x{h} page bitmap")));
+        }
+        // SAFETY: `bmp` and `pg` are live; flag 0x01 draws annotations.
+        unsafe {
+            (r.bitmap_fill)(bmp, 0, 0, w, h, 0xFFFF_FFFF);
+            (r.render_page)(bmp, pg, 0, 0, w, h, 0, 0x01);
+        }
+        // SAFETY: the buffer holds `stride * h` bytes while `bmp` lives.
+        let (buf, stride) = unsafe { ((r.bitmap_buffer)(bmp).cast::<u8>(), (r.bitmap_stride)(bmp) as usize) };
+        let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+        if !buf.is_null() {
+            for y in 0..h as usize {
+                // SAFETY: row `y` lies inside the bitmap buffer.
+                let row = unsafe { std::slice::from_raw_parts(buf.add(y * stride), w as usize * 4) };
+                for px in row.chunks_exact(4) {
+                    rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                }
+            }
+        }
+        // SAFETY: destroyed and closed once, after their last use.
+        unsafe {
+            (r.bitmap_destroy)(bmp);
+            (api.close_page)(pg);
+        }
+        if rgb.is_empty() {
+            return Err(Error::Malformed("PDFium returned no bitmap".into()));
+        }
+        Ok(PageImage { page, width: w as u32, height: h as u32, rgb })
+    })
 }
 
 pub(crate) fn extract<R: Read + Seek>(mut r: R, opts: &Options) -> Result<Extracted> {

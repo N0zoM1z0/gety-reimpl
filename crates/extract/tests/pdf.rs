@@ -209,3 +209,25 @@ fn pdf_without_library_is_an_error_not_a_panic() {
         "{r:?}"
     );
 }
+
+#[test]
+fn scanned_pages_are_found_and_rendered() {
+    let Some(opts) = opts() else {
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("gy-pdf-render-{}.pdf", std::process::id()));
+    std::fs::write(&path, sample()).unwrap();
+    // Page 2 has no text layer.
+    assert_eq!(gy_extract::textless_pages(&path, &opts, 1, 10).unwrap(), vec![2]);
+    let img = gy_extract::render_page(&path, &opts, 1, 72.0, 4000).unwrap();
+    assert_eq!((img.page, img.rgb.len()), (1, img.width as usize * img.height as usize * 3));
+    assert!(img.width > 100 && img.height > 100, "{}x{}", img.width, img.height);
+    // White page with some dark text pixels.
+    let dark = img.rgb.chunks_exact(3).filter(|p| p[0] < 128).count();
+    assert!(dark > 50 && dark < img.rgb.len() / 3 / 4, "{dark}");
+    // The long side is capped.
+    let small = gy_extract::render_page(&path, &opts, 1, 300.0, 500).unwrap();
+    assert!(small.width.max(small.height) <= 500);
+    assert!(gy_extract::render_page(&path, &opts, 9, 72.0, 500).is_err());
+    let _ = std::fs::remove_file(path);
+}

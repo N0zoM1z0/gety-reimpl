@@ -84,7 +84,7 @@ mod xml;
 
 pub use error::{Error, Result};
 pub use kind::{EXTENSIONS, Kind, kind_for_extension};
-pub use pdf::pdfium_available;
+pub use pdf::{PageImage, pdfium_available, render_page, textless_pages};
 
 /// How the extracted text is to be interpreted (the reference's
 /// `content_format` column).
