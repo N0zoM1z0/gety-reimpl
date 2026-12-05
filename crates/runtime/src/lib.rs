@@ -3,7 +3,8 @@
 //! [`parts`] picks the extraction, full-text and semantic engines this
 //! build has; [`start`] opens a profile and brings up every front door
 //! (workers, watchers, CLI socket, REST/MCP server, host record). Both the
-//! desktop app and `gy serve` go through here.
+//! desktop app and `gy serve` go through here. Custom (Deno) connectors
+//! are attached with their scheduler (`gy-connect`).
 
 use gy_host::plug::{ContentIndex, Extracted, Extractor, Snippet};
 use gy_host::{Engine, Parts, Paths};
@@ -93,6 +94,7 @@ pub fn start(paths: Paths, api_port: Option<u16>, lan: bool) -> std::io::Result<
     let engine = Engine::open(paths, parts)?;
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
     engine.start_workers(workers);
+    gy_connect::start(&engine, gy_connect::Options::default());
     let endpoint = engine.paths.endpoint();
     gy_host::ipc::serve(engine.clone(), &endpoint)?;
     let port = api_port.unwrap_or_else(|| engine.settings.get("general.api_port").and_then(|v| v.as_u64()).unwrap_or(31226) as u16);

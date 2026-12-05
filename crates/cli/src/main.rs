@@ -12,7 +12,11 @@
 //!           [--sort-order ascending|descending] [--update-time-from ISO] [--update-time-to ISO]
 //!           [--folder PATH]... [-w WORKSPACE]
 //! gy doc <connector_id> <doc_id> [--page-start N] [--page-end N]   |  gy doc reindex <connector_id> <doc_id>
-//! gy connector list|show <id>|add <path> [--name N]|remove|enable|disable|poll|restart|rebuild <id>
+//! gy connector list|show <id>|add <path> [--name N]|remove|enable|disable|poll [--wait]|restart|rebuild <id>
+//! gy connector install <dir> | --github owner/repo [--version v] | --npm pkg[@version]
+//!           [--config JSON|FILE|-] [--set key=value]... [--yes] [--dry-run]
+//! gy connector configure <id> [--config …] [--set key=value]... [--schedule manual|interval|daily [--every 5m] [--at HH:MM]]
+//! gy connector outdated | update <id> [--version v] [--yes] [--dry-run] | versions <id>
 //! gy status | gy index pause|resume|boost
 //! gy api|mcp list|add <name>|remove <name>
 //! gy config list|get <key>|set <key> <value>
@@ -21,6 +25,7 @@
 //! global: --json, --host npipe://name|unix:///path (env GY_HOST)
 //! ```
 
+mod connector;
 mod dev;
 mod proxy;
 
@@ -36,7 +41,8 @@ struct Args {
 const VALUE_OPTS: &[&str] = &[
     "-n", "--limit", "--offset", "-c", "--connector", "-e", "--ext", "--match-scope", "--sort-by", "--sort-order",
     "--update-time-from", "--update-time-to", "--folder", "-w", "--workspace", "--page-start", "--page-end", "--name",
-    "--host", "--api-port", "--url", "--key", "-o", "--kind",
+    "--host", "--api-port", "--url", "--key", "-o", "--kind", "--github", "--npm", "--version", "--config", "--set",
+    "--schedule", "--every", "--at",
 ];
 
 impl Args {
@@ -207,26 +213,31 @@ fn run(raw: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
                 println!("{}", d["content"].as_str().unwrap_or(""));
             })
         }
+        "connector" if matches!(sub, "install" | "configure" | "outdated" | "update" | "versions") => connector::run(&a, sub)?,
         "connector" => {
             let (method, params) = match sub {
                 "list" => ("connector.list", json!({})),
                 "show" => ("connector.show", json!({"id": arg(1)})),
                 "add" => ("connector.add", json!({"path": arg(1), "name": a.opt(&["--name"])})),
-                "remove" | "enable" | "disable" | "poll" | "restart" | "rebuild" => (match sub {
+                "poll" => ("connector.poll", json!({"id": arg(1), "wait": a.flag("--wait")})),
+                "remove" | "enable" | "disable" | "restart" | "rebuild" => (match sub {
                     "remove" => "connector.remove",
                     "enable" => "connector.enable",
                     "disable" => "connector.disable",
-                    "poll" => "connector.poll",
                     "restart" => "connector.restart",
                     _ => "connector.rebuild",
                 }, json!({"id": arg(1)})),
-                _ => return Err("usage: gy connector list|show|add|remove|enable|disable|poll|restart|rebuild".into()),
+                _ => return Err("usage: gy connector list|show|add|install|configure|remove|enable|disable|poll|restart|rebuild|outdated|update|versions".into()),
             };
             let r = call(&a, method, params)?;
             print(&a, &r, |v| match v.as_array() {
                 Some(list) => {
                     for c in list {
-                        println!("{:<12} {:<20} {:>7} docs  {}", c["id"].as_str().unwrap_or(""), c["name"].as_str().unwrap_or(""), c["documents"], c["path"].as_str().unwrap_or(""));
+                        let place = match c["path"].as_str().filter(|p| !p.is_empty()) {
+                            Some(p) => p.to_string(),
+                            None => format!("{} {}", c["type"].as_str().unwrap_or(""), c["version"].as_str().unwrap_or("")),
+                        };
+                        println!("{:<12} {:<20} {:>7} docs  {}", c["id"].as_str().unwrap_or(""), c["name"].as_str().unwrap_or(""), c["documents"], place);
                     }
                 }
                 None => println!("{}", serde_json::to_string_pretty(v).unwrap_or_default()),
@@ -334,7 +345,8 @@ Usage: gy [--json] [--host URL] <command>
 Commands:
   search     Search documents across sources
   doc        Fetch a document (or `doc reindex`)
-  connector  Manage sources: list, show, add, remove, enable, disable, poll, restart, rebuild
+  connector  Manage sources: list, show, add, install, configure, remove, enable, disable,
+             poll, restart, rebuild, outdated, update, versions
   status     Show the running host and its indexing progress
   index      Pause, resume or speed up background indexing
   api        Manage REST API keys

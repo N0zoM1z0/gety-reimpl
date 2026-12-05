@@ -12,11 +12,21 @@ use gy_catalog::DocState;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 
-fn err(kind: &str, message: impl Into<String>) -> Value {
+/// Methods served outside this crate (custom connectors), consulted before
+/// the host's own. Register with [`Engine::register_extension`].
+pub trait RpcExtension: Send + Sync {
+    /// The full response (`ok`/`err` shape) for `method`, or `None` to
+    /// leave the request to the next extension and finally the host.
+    fn handle(&self, engine: &Engine, method: &str, params: &Value) -> Option<Value>;
+}
+
+/// An error response.
+pub fn err(kind: &str, message: impl Into<String>) -> Value {
     json!({"ok": false, "error": {"kind": kind, "message": message.into()}})
 }
 
-fn ok(v: Value) -> Value {
+/// A success response.
+pub fn ok(v: Value) -> Value {
     json!({"ok": true, "result": v})
 }
 
@@ -35,6 +45,11 @@ impl Engine {
     pub fn dispatch(&self, req: &Value) -> Value {
         let method = s(req, "method").unwrap_or("");
         let p = req.get("params").cloned().unwrap_or(json!({}));
+        for x in self.extensions() {
+            if let Some(v) = x.handle(self, method, &p) {
+                return v;
+            }
+        }
         match method {
             "status" => ok(self.status()),
             "search" => match serde_json::from_value::<SearchParams>(p) {
@@ -183,6 +198,11 @@ impl Engine {
     }
 
     fn source_json(&self, c: &crate::engine::SourceConfig) -> Value {
+        if c.kind == "custom" {
+            let n = self.custom_count(&c.id);
+            let version = c.extra.get("version").cloned().unwrap_or(Value::Null);
+            return json!({"id": c.id, "name": c.name, "type": c.kind, "path": c.path, "enabled": c.enabled, "documents": n, "extracted": n, "version": version});
+        }
         let (docs, done) = match self.source_root(c) {
             Some(r) => {
                 let cat = self.catalog.read().unwrap();

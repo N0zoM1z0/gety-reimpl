@@ -66,6 +66,6 @@ tool. Feature-level status lives in
 
 ## P6 — Extensibility and deep extraction
 
-- [ ] Custom connectors compatible with the reference's Deno SDK and wire protocol (sandboxed runtime downloaded on demand).
+- [x] Custom connectors compatible with the reference's Deno SDK and wire protocol (sandboxed runtime downloaded on demand): `gy-connect` + `gy-net`, spec in [07-connectors.md](docs/reverse-engineering/07-connectors.md).
 - [ ] OCR on the shared inference layer (open PP-OCR models), platform OCR backends optional; scanned PDFs.
 - [ ] HWP and remaining formats; macOS/Linux platform crates and a host-served web UI.

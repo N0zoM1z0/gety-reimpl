@@ -11,7 +11,7 @@ unlimited here.
 | | NTFS volume connectors: MFT enumeration, USN journal, elevated helper | P1 | ported (documents + folders only, change events) | `gy-ntfs` tests, mkntfs image |
 | | Filters: hidden/system/temp, file-name and path globs, excluded extensions and groups, excluded folders | P1 | done (built-ins measured) | probe corpus 170/170 |
 | | File-type policies (built-in registry, enabled/ocr/semantic per type) | P1 | registry + policies done; reconcile in P4 | `filetype` tests |
-| | Custom connectors (Deno runtime, wire protocol 0.2.0, permission sandbox, GitHub/npm install, updates) | P6 | not started | — |
+| | Custom connectors (Deno runtime, wire protocol 0.2.0, permission sandbox, GitHub/npm install, updates) | P6 | done: pinned Deno 2.8.1 downloaded on demand, own runner/SDK, sandbox flags, local/GitHub/npm installs, outdated/update with resyncs, scheduler; published `@gety-connectors/*` packages run unchanged | `gy-connect` tests (sample connector, fake GitHub/npm) |
 | | First-launch scope wizard | P5 | not started | — |
 | **Extraction** | Plain text with encoding detection, Markdown, HTML → Markdown | P2 | not started | — |
 | | DOCX, PPTX, XLSX (cell anchors), ODF | P2 | not started | — |

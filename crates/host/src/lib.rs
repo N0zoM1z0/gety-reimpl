@@ -30,6 +30,7 @@ pub mod settings;
 pub use custom::{CUSTOM_BIT, CustomDoc, CustomOp};
 pub use engine::{Engine, Parts, SourceConfig, Workspace};
 pub use paths::Paths;
+pub use rpc::RpcExtension;
 
 /// Current Unix time in seconds.
 pub fn now_unix() -> i64 {

@@ -17,6 +17,8 @@ members = [
     "crates/host",
     "crates/runtime",
     "crates/cli",
+    "crates/net",
+    "crates/connect",
     "oracle",
 ]
 
@@ -42,6 +44,8 @@ gy-host = { path = "crates/host" }
 gy-vector = { path = "crates/vector" }
 gy-semantic = { path = "crates/semantic" }
 gy-runtime = { path = "crates/runtime" }
+gy-net = { path = "crates/net" }
+gy-connect = { path = "crates/connect" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

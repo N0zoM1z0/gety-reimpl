@@ -72,3 +72,4 @@ Pitfalls observed:
 4. [04-search.md](04-search.md) — what gets indexed, query semantics, score fusion, snippets (measured)
 5. [05-pro-account-telemetry.md](05-pro-account-telemetry.md) — paid-plan gating, account, quota, telemetry (not reimplemented)
 6. [06-chunking.md](06-chunking.md) — which fields are chunked, the token window splitter and its break rules, stored int8 vectors (measured)
+7. [07-connectors.md](07-connectors.md) — custom Deno connectors: manifest, permission sandbox, wire protocol 0.2.0, SDK surface, GitHub/npm installs, version switching

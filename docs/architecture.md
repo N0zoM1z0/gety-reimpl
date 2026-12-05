@@ -56,6 +56,10 @@ gy-ocr       PP-OCR-style detection + recognition on gy-infer; platform OCR
 gy-search    query parsing, the three retrieval paths, weighted reciprocal-rank
              fusion, filters (connector, extension, folder, time, workspace), facets P2–P3
 gy-host      the daemon: connectors, queues, compute governor, settings, endpoints P4
+gy-net       blocking HTTPS (rustls): redirects, env proxies, verified resumable
+             downloads (connector packages, the Deno runtime, models)             ✔ P6
+gy-connect   custom connectors: manifests, Deno sandbox flags, own runner + SDK,
+             GitHub/npm installers, version switching, poll scheduler             ✔ P6
 gy-cli       `gety`-compatible command line + stdio MCP bridge                     P4
 gy-app       Windows desktop shell                                                P5
 gy-oracle    differential harness against the reference (Windows)                 ✔ P0

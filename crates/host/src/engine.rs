@@ -96,6 +96,7 @@ pub struct Engine {
     watchers: Mutex<Vec<gy_fs::watch::Watcher>>,
     /// Volume sources kept current from their change journal.
     pub(crate) journaled: Mutex<HashSet<String>>,
+    extensions: RwLock<Vec<Arc<dyn crate::rpc::RpcExtension>>>,
 }
 
 impl Engine {
@@ -135,8 +136,18 @@ impl Engine {
             api_url: Mutex::new(None),
             watchers: Mutex::new(Vec::new()),
             journaled: Mutex::new(HashSet::new()),
+            extensions: RwLock::new(Vec::new()),
         });
         Ok(e)
+    }
+
+    /// Serve more methods through the dispatcher (custom connectors).
+    pub fn register_extension(&self, ext: Arc<dyn crate::rpc::RpcExtension>) {
+        self.extensions.write().unwrap().push(ext);
+    }
+
+    pub(crate) fn extensions(&self) -> Vec<Arc<dyn crate::rpc::RpcExtension>> {
+        self.extensions.read().unwrap().clone()
     }
 
     pub fn sources(&self) -> Vec<SourceConfig> {

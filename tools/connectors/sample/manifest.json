@@ -1,0 +1,30 @@
+{
+  "id": "gy-sample-notes",
+  "name": "Sample Notes",
+  "version": "1.0.0",
+  "min_gety_app_version": "0.7.0",
+  "entry": "main.ts",
+  "capabilities": ["data-source"],
+  "description": "Synthetic notes for trying and testing custom connectors: two batches per poll, a delete and a checkpoint.",
+  "author": { "name": "gety-reimpl" },
+  "schedule": { "strategy": "manual" },
+  "config": {
+    "fields": [
+      { "id": "topic", "title": "Topic", "type": "text", "default_value": "galaxy" },
+      { "id": "delay_ms", "title": "Pause between the batches (ms)", "type": "number", "default_value": 0 },
+      {
+        "id": "probe",
+        "title": "Behaviour probe",
+        "type": "dropdown",
+        "options": [
+          { "value": "none", "label": "None" },
+          { "value": "read_home", "label": "Read a file under ~ (not granted)" },
+          { "value": "spin", "label": "Spin without yielding after the first batch" }
+        ],
+        "default_value": "none"
+      }
+    ]
+  },
+  "doc_link": { "kind": "url", "field": "url" },
+  "permissions": {}
+}
