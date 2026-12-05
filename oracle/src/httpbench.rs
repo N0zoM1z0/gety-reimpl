@@ -239,3 +239,29 @@ pub fn run(o: &Opts) -> io::Result<Value> {
         "queries": queries,
     }))
 }
+
+/// `GET`s (and one unauthorised search) against a REST API, saved raw as
+/// one JSON object `{request: {status, body}}`: the shapes of the other
+/// routes and of errors. `doc` names a document as `connector_id/doc_id`.
+pub fn probe(endpoint: &str, key: &str, doc: Option<&str>) -> io::Result<Value> {
+    let (host, base) = split_url(endpoint)?;
+    let mut conn = Conn { host, reader: None };
+    let mut out = serde_json::Map::new();
+    let mut get = |name: &str, path: String, key: &str, body: Option<&str>| -> io::Result<()> {
+        let (status, b) = conn.send(&path, key, body)?;
+        let v: Value = serde_json::from_slice(&b).unwrap_or_else(|_| json!(String::from_utf8_lossy(&b).chars().take(2000).collect::<String>()));
+        out.insert(name.into(), json!({"status": status, "body": v}));
+        Ok(())
+    };
+    get("connectors", format!("{base}/connectors"), key, None)?;
+    get("workspaces", format!("{base}/workspaces"), key, None)?;
+    get("search_bad_key", format!("{base}/search"), "not-a-key", Some(r#"{"query": "x"}"#))?;
+    get("search_bad_body", format!("{base}/search"), key, Some(r#"{"limit": "many"}"#))?;
+    get("search_get", format!("{base}/search?query=x"), key, None)?;
+    if let Some(d) = doc {
+        get("doc", format!("{base}/connectors/{d}"), key, None)?;
+        get("doc_pages", format!("{base}/connectors/{d}?page_start=1&page_end=1"), key, None)?;
+        get("doc_missing", format!("{base}/connectors/{}/docs/0", d.split('/').next().unwrap_or("x")), key, None)?;
+    }
+    Ok(Value::Object(out))
+}

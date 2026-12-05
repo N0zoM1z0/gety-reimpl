@@ -267,6 +267,14 @@ mod win {
             };
             let v = crate::httpbench::run(&bench)?;
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            // With a sample: the other routes and errors next to it.
+            if let Some(sample) = &o.sample {
+                let first: Value = std::fs::read(sample).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+                let r = &first["data"]["results"][0];
+                let doc = r["connector_id"].as_str().zip(r["doc_id"].as_str()).map(|(c, d)| format!("{c}/docs/{d}"));
+                let p = crate::httpbench::probe(&bench.endpoint, &bench.key, doc.as_deref())?;
+                std::fs::write(format!("{sample}.probe.json"), serde_json::to_string_pretty(&p).unwrap_or_default())?;
+            }
             return Ok(());
         }
         ensure_connector(&cli, corpus)?;
