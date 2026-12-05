@@ -128,6 +128,34 @@ full-text tables. It took the reference 21 minutes on the Windows host
 (reading from the temp folder, AI paused) against our 21–34 s on WSL2's
 ext4 — not a like-for-like timing.
 
+### Audit of 2026-12-05 (CPU, memory, lock hold times)
+
+Found by reading the host and engines end to end; each fix measured A/B
+on the same machine (interleaved runs, load average 4–8).
+
+| Area | Problem | Fix | Effect |
+| --- | --- | --- | --- |
+| OCR deep pass | With OCR on, every PDF was extracted again, its text layer scanned again and, with no scanned page, the same text re-indexed and **re-embedded** | The fast pass's page ranges decide; a deep pass with nothing to add leaves index and vectors alone | Text PDFs: one extraction, one embedding |
+| Content index | `maintain()` never ran: a segment per idle commit, deleted documents kept for ever | Merged on a background-priority thread after idle saves; merged segments capped at a quarter of the index (≥ 32 MiB) to keep parallel BM25 | 6 bursts of changes → 1 segment |
+| Semantic queue | Every queued document held its whole text; enabling semantic search queued the text of every document | Jobs hold the title; the worker reads the text back from the content index | Backlog memory: titles only |
+| Search lock | The query embedding (3–10 ms) ran under the catalog read lock (writer-preferring) | Embedding on its own thread before the lock, alongside title and content search | Lock held for the vector scan only |
+| Title search | Every match sorted (two `mtime` reads per comparison) | Best 1000 selected, then sorted | 76 k matches: 11–15 → ~3.5 ms |
+| Re-sync | `sync_dir` found children by scanning the whole catalog: directories × rows; names matched pairwise per directory | One-pass `ChildIndex` (tree epoch for other writers); hash maps for names and renames | 100 k files / 1 011 dirs: 0.65 → 0.55 s (grows with dirs × rows) |
+| Walk filter | `Filter::excludes` allocated and re-lowered globs per entry | Globs compiled with a required literal; scratch buffers | 100 k entries 262–282 → 37–45 ms; re-sync 0.55 → 0.33 s; walk of 100 k files 270 ms |
+| Prefix reads | A large document's whole compressed block was read for a 32 KiB prefix | Compressed bytes streamed through positioned reads | Re-rank reads of 200 candidates 2.7–2.9 → 1.5–1.6 ms |
+| Snippets | Long documents: every 16 KiB chunk tokenised until a match; misses decompressed 512 KiB at once; the term list rebuilt per token | Substring pre-test on ASCII chunks; 128 KiB step before 512 KiB; terms built once | 20 book results: ~11 → ~8.7 ms |
+| Vector scan | A hash lookup of the deleted-keys map per chunk | Once per document run | Fewer lookups by the chunks per document |
+
+Correctness found on the way: a watcher batch with a change in the
+source root dropped the subfolders' changes of the same burst, and lost
+events re-synced only the root's top level (now a full re-walk); a
+directory whose catalog slot was reused during a re-sync could be synced
+at its old path, removing the new row's tree.
+
+Left as is: the desktop preview of a very large document reads its whole
+text (transient, user-paced); the first-chunk snippet pass tokenises
+16 KiB per result (2.6–4 ms for 20 results).
+
 ## Targets
 
 | Metric | Target |

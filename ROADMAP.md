@@ -51,7 +51,7 @@ tool. Feature-level status lives in
 
 - [x] `gy-host`: folder and volume sources, reconciliation, extraction workers, a deep-extraction pass (OCR) on a background-priority thread, compute governor (pause for a period or until resumed, boost on AC power, battery saver), status, settings, heap trimming after indexing bursts.
 - [x] `gy-cli`: `gety`-compatible commands and JSON output; local socket endpoint (named pipe / Unix socket) and host record; `mcp-proxy` stdio bridge.
-- [x] REST `/api/v1` and MCP (Search, GetDoc, ListConnectors, ListWorkspaces) with API/MCP keys, LAN access switch; a host-served web UI.
+- [x] REST `/api/v1` and MCP (Search, GetDoc, ListConnectors, ListWorkspaces) with API/MCP keys, LAN access switch; a host-served web UI. REST answers in the reference's envelope and shapes (checked live, 2026-12-05), PDF page numbers and page ranges included.
 - [x] Workspaces, folder filters, facets (connector, extension, update time).
 - [x] Data-sharing confirmation (`general.data_sharing_control = ask_every_time`): the desktop app asks before API/MCP clients receive document data; a headless host refuses such requests with the reference's error codes.
 
@@ -91,9 +91,12 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
   31 ms on a corpus of real papers and books (target 20 ms;
   `docs/performance-baseline.md`). Long documents are now bounded: the
   proximity re-rank reads 32 KiB of each candidate and snippets 16 KiB
-  (512 KiB when no match is near the start). Positions in the postings
-  (the reference's exact bonus for every match) remain the structural
-  option; not needed at these numbers.
+  (then 128 KiB, then 512 KiB when no match is near the start). The
+  first snippet pass still tokenises 16 KiB per result (2.6–4 ms for a
+  page of 20 book results). Positions in the postings (the reference's
+  exact bonus for every match) remain the structural option; not needed
+  at these numbers. The audit of 2026-12-05 (same document) removed the
+  other hot spots found in the host.
 - **Lexical order** (26/41 identical): the rest are title ties the
   reference breaks arbitrarily per process (not reproducible) and
   three-term content weights the BM25 probe does not pin down
@@ -118,7 +121,8 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
 - **Semantic parity** stops at float noise (document sets Jaccard 0.94);
   nothing further is expected without bit-matching ONNX Runtime.
 - **Previews**: PDF layout blocks (page/text/image boxes) are not
-  extracted.
+  extracted. The desktop preview of a very large document reads its
+  whole text to show a 60 k-character window (transient memory).
 - **Other platforms**: no native desktop shell outside Windows (the host
   and its web UI run everywhere); `gy-infer` has no NEON kernels.
 - **Index size**: 41 MB against the reference's 162–170 MB on the same
