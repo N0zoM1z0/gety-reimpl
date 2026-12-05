@@ -39,51 +39,10 @@ impl Analyzed {
     }
 }
 
-/// Whitespace for the tokenizer (`char::is_whitespace` on ASCII).
-#[inline]
-fn is_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\t'..=b'\r')
-}
-
-/// Tokenize `text` exactly as [`gy_text::for_each_token`] does. Tokens
-/// never span whitespace, so the text is cut at ASCII whitespace; pure
-/// ASCII pieces take a byte loop (letter/digit runs lower-cased, any other
-/// byte a token of its own), everything else goes through `gy-text`.
-/// `fast_path_is_gy_text` (tests) checks the equivalence.
+/// Tokenize `text` exactly as [`gy_text::for_each_token`] does (through
+/// its ASCII fast path, [`gy_text::for_each_term`]).
 fn analyze_into(text: &str, a: &mut Analyzed, buf: &mut String, lower: &mut Vec<u8>) {
-    let b = text.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        while i < b.len() && is_space(b[i]) {
-            i += 1;
-        }
-        let start = i;
-        while i < b.len() && !is_space(b[i]) {
-            i += 1;
-        }
-        // Both ends sit next to ASCII bytes (or the text ends), so they are
-        // character boundaries.
-        let piece = &text[start..i];
-        if !piece.is_ascii() {
-            gy_text::for_each_token(piece, buf, |t, _, _| a.add(t.as_bytes()));
-            continue;
-        }
-        let p = piece.as_bytes();
-        let mut k = 0;
-        while k < p.len() {
-            if p[k].is_ascii_alphanumeric() {
-                lower.clear();
-                while k < p.len() && p[k].is_ascii_alphanumeric() {
-                    lower.push(p[k].to_ascii_lowercase());
-                    k += 1;
-                }
-                a.add(lower);
-            } else {
-                a.add(&p[k..k + 1]);
-                k += 1;
-            }
-        }
-    }
+    gy_text::for_each_term(text, buf, lower, |t| a.add(t));
 }
 
 thread_local! {

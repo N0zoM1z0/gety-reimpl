@@ -116,7 +116,7 @@ impl ContentIndex for Fts {
     fn commit(&self) -> std::io::Result<()> {
         self.0.commit()
     }
-    fn search(&self, q: &gy_text::Query, filter: &dyn Fn(u64) -> bool, limit: usize) -> (Vec<(u64, f64)>, usize) {
+    fn search(&self, q: &gy_text::Query, filter: &(dyn Fn(u64) -> bool + Sync), limit: usize) -> (Vec<(u64, f64)>, usize) {
         let (hits, total) = self.0.search(q, filter, limit);
         let multi: Vec<bool> = hits.iter().map(|h| h.terms >= 2).collect();
         let mut hits: Vec<(u64, f64)> = hits.into_iter().map(|h| (h.key, h.score)).collect();

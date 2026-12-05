@@ -48,7 +48,7 @@ pub trait ContentIndex: Send + Sync {
     fn delete(&self, key: u64) -> std::io::Result<()>;
     fn commit(&self) -> std::io::Result<()>;
     /// Ranked matches (best first, at most `limit`, 0 = all) and the total count.
-    fn search(&self, q: &gy_text::Query, filter: &dyn Fn(u64) -> bool, limit: usize) -> (Vec<(u64, f64)>, usize);
+    fn search(&self, q: &gy_text::Query, filter: &(dyn Fn(u64) -> bool + Sync), limit: usize) -> (Vec<(u64, f64)>, usize);
     fn snippets(&self, key: u64, q: &gy_text::Query, max: usize) -> Vec<Snippet>;
     /// Snippets and the Markdown flag of several documents (a page of
     /// results); `None` for documents without stored text.

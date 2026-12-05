@@ -31,7 +31,7 @@ impl ContentIndex for MemIndex {
     fn commit(&self) -> std::io::Result<()> {
         Ok(())
     }
-    fn search(&self, q: &gy_text::Query, filter: &dyn Fn(u64) -> bool, _limit: usize) -> (Vec<(u64, f64)>, usize) {
+    fn search(&self, q: &gy_text::Query, filter: &(dyn Fn(u64) -> bool + Sync), _limit: usize) -> (Vec<(u64, f64)>, usize) {
         let docs = self.0.lock().unwrap();
         let mut hits: Vec<(u64, f64)> = docs
             .iter()

@@ -125,6 +125,55 @@ pub fn for_each_token(text: &str, buf: &mut String, mut f: impl FnMut(&str, usiz
     }
 }
 
+/// Whitespace for the tokenizer (`char::is_whitespace` on ASCII).
+#[inline]
+fn is_ascii_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t'..=b'\r')
+}
+
+/// Call `f(folded_token)` for every token of `text`: the same tokens in
+/// the same order as [`for_each_token`], without their offsets, much
+/// faster on ASCII text. Tokens never span whitespace, so the text is cut
+/// at ASCII whitespace; pure ASCII pieces take a byte loop (letter/digit
+/// runs lower-cased, any other byte a token of its own), everything else
+/// goes through [`for_each_token`]. `buf` and `lower` are scratch space
+/// reused across calls.
+pub fn for_each_term(text: &str, buf: &mut String, lower: &mut Vec<u8>, mut f: impl FnMut(&[u8])) {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && is_ascii_space(b[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < b.len() && !is_ascii_space(b[i]) {
+            i += 1;
+        }
+        // Both ends sit next to ASCII bytes (or the text ends), so they are
+        // character boundaries.
+        let piece = &text[start..i];
+        if !piece.is_ascii() {
+            for_each_token(piece, buf, |t, _, _| f(t.as_bytes()));
+            continue;
+        }
+        let p = piece.as_bytes();
+        let mut k = 0;
+        while k < p.len() {
+            if p[k].is_ascii_alphanumeric() {
+                lower.clear();
+                while k < p.len() && p[k].is_ascii_alphanumeric() {
+                    lower.push(p[k].to_ascii_lowercase());
+                    k += 1;
+                }
+                f(lower);
+            } else {
+                f(&p[k..k + 1]);
+                k += 1;
+            }
+        }
+    }
+}
+
 /// All tokens of `text` (convenience form of [`for_each_token`]).
 pub fn tokens(text: &str) -> Vec<Token> {
     let mut out = Vec::new();
@@ -161,6 +210,30 @@ pub fn utf16_len(s: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn term_fast_path_matches_for_each_token() {
+        let alphabet: Vec<char> =
+            "aZ09_-.,#( )\t\n\r\u{b}\u{c}\u{0}\u{7f}\u{1f}é\u{301}ÅßİΣ预算。ＡＢ１\u{3000}\u{a0}😀데이ーxyzABC".chars().collect();
+        let fast = |s: &str| {
+            let mut v = Vec::new();
+            for_each_term(s, &mut String::new(), &mut Vec::new(), |t| v.push(String::from_utf8(t.to_vec()).unwrap()));
+            v
+        };
+        let slow = |s: &str| tokens(s).into_iter().map(|t| t.text).collect::<Vec<_>>();
+        let mut seed = 7u64;
+        for len in 0..600 {
+            let mut s = String::new();
+            for _ in 0..len % 80 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s.push(alphabet[(seed >> 33) as usize % alphabet.len()]);
+            }
+            assert_eq!(fast(&s), slow(&s), "{s:?}");
+        }
+        for s in ["", "   ", "ABC def_ghi", "Zürich, café", "parse_config_file()", "x\u{b}y\u{c}z", "budget-report 2024 预算 Report"] {
+            assert_eq!(fast(s), slow(s), "{s:?}");
+        }
+    }
 
     fn texts(s: &str) -> Vec<String> {
         tokens(s).into_iter().map(|t| t.text).collect()

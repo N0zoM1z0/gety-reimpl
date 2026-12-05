@@ -21,9 +21,11 @@ use std::fs::File;
 use std::io;
 
 /// Target uncompressed block size. Small enough that reading one
-/// document (snippets, the proximity re-rank) stays cheap: 16 KiB blocks
-/// read about three times faster than 64 KiB ones for ~8 % more space.
-pub const BLOCK_BYTES: usize = 16 * 1024;
+/// document (snippets, the proximity re-rank of up to 200 candidates)
+/// stays cheap: 8 KiB blocks read about twice as fast as 16 KiB ones for
+/// ~6 % more space (and about six times as fast as 64 KiB ones). Only
+/// writers use it: segments with other block sizes read the same.
+pub const BLOCK_BYTES: usize = 8 * 1024;
 pub const INDEX_ENTRY: usize = 16;
 
 pub struct StoreWriter {

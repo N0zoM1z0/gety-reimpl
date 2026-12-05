@@ -83,11 +83,12 @@ impl Query {
 pub fn min_interval(text: &str, q: &Query) -> (usize, Option<usize>) {
     let terms = q.terms();
     let mut pos: Vec<Vec<usize>> = vec![Vec::new(); terms.len()];
-    let mut buf = String::new();
+    let (mut buf, mut lower) = (String::new(), Vec::new());
     let mut i = 0usize;
-    crate::for_each_token(text, &mut buf, |t, _, _| {
+    crate::for_each_term(text, &mut buf, &mut lower, |t| {
         for (k, qt) in terms.iter().enumerate() {
-            if if qt.prefix { t.starts_with(qt.text.as_str()) } else { t == qt.text } {
+            let qb = qt.text.as_bytes();
+            if if qt.prefix { t.starts_with(qb) } else { t == qb } {
                 pos[k].push(i);
             }
         }

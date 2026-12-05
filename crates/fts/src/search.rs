@@ -23,6 +23,11 @@ use std::collections::BinaryHeap;
 pub const K1: f64 = 1.2;
 pub const B: f64 = 0.75;
 
+/// Threads scoring sources (segments) in parallel.
+const SEARCH_THREADS: usize = 4;
+/// Postings below which a query is scored on the calling thread.
+const PARALLEL_POSTINGS: u64 = 1 << 16;
+
 #[derive(Clone, Copy)]
 pub enum View<'a> {
     Disk(&'a Segment),
@@ -72,12 +77,45 @@ impl Postings<'_> {
         }
     }
 
+    /// Calls `f` on consecutive runs of postings: decoding is kept apart
+    /// from the caller's loop, which then runs over a plain slice.
+    #[inline]
+    fn for_each_batch(&self, mut f: impl FnMut(&[(u32, u32)])) {
+        match self {
+            Postings::None => {}
+            Postings::Disk(s, info) => batches(s.postings(*info), &mut f),
+            Postings::Mem(l) => batches(l.iter(), &mut f),
+            Postings::Merged(v) => v.chunks(BATCH).for_each(f),
+        }
+    }
+
     fn df(&self) -> u32 {
         match self {
             Postings::None => 0,
             Postings::Disk(_, info) => info.df,
             Postings::Mem(l) => l.df(),
             Postings::Merged(v) => v.len() as u32,
+        }
+    }
+}
+
+/// Postings decoded per call of a batch consumer.
+const BATCH: usize = 256;
+
+#[inline]
+fn batches(mut it: impl Iterator<Item = (u32, u32)>, f: &mut impl FnMut(&[(u32, u32)])) {
+    let mut buf = [(0u32, 0u32); BATCH];
+    loop {
+        let mut n = 0;
+        for p in it.by_ref().take(BATCH) {
+            buf[n] = p;
+            n += 1;
+        }
+        if n > 0 {
+            f(&buf[..n]);
+        }
+        if n < BATCH {
+            break;
         }
     }
 }
@@ -234,7 +272,7 @@ pub fn search(
     n_live: u64,
     live_tokens: u64,
     q: &Query,
-    filter: &dyn Fn(DocKey) -> bool,
+    filter: &(dyn Fn(DocKey) -> bool + Sync),
     limit: usize,
 ) -> (Vec<Hit>, usize) {
     if q.is_empty() || n_live == 0 {
@@ -259,25 +297,56 @@ pub fn search(
     }
     let avgdl = live_tokens as f64 / n_live as f64;
 
-    // Phase 2: per source, score and collect.
-    let mut top = TopK { limit, total: 0, heap: BinaryHeap::new(), all: Vec::new() };
-    for (si, src) in srcs.iter().enumerate() {
-        if resolved.iter().all(|r| matches!(r[si], Postings::None)) {
-            continue;
-        }
+    // Phase 2: per source, score and collect. Sources are independent:
+    // large queries score them on several threads, largest first, each
+    // into its own top list; the lists are merged exactly.
+    let mut work: Vec<(usize, u64)> = (0..srcs.len())
+        .map(|si| (si, resolved.iter().map(|r| u64::from(r[si].df())).sum::<u64>()))
+        .filter(|&(si, _)| resolved.iter().any(|r| !matches!(r[si], Postings::None)))
+        .collect();
+    work.sort_by(|a, b| b.1.cmp(&a.1));
+    let score = |si: usize, top: &mut TopK| {
+        let src = &srcs[si];
         let ctx = Ctx { resolved: &resolved, si, idfs: &idfs, avgdl, dead: src.dead, plan: &plan, filter };
         match src.view {
-            View::Disk(s) => ctx.run(s.n_docs as usize, |d| s.dl(d), |d| s.key(d), &mut top),
-            View::Mem(m) => ctx.run(m.n_docs() as usize, |d| m.dl(d), |d| m.key(d), &mut top),
+            View::Disk(s) => ctx.run(s.n_docs as usize, |d| s.dl(d), |d| s.key(d), top),
+            View::Mem(m) => ctx.run(m.n_docs() as usize, |d| m.dl(d), |d| m.key(d), top),
         }
-    }
-    let total = top.total;
-    let sorted = if limit == 0 {
-        top.all.sort_unstable();
-        top.all
-    } else {
-        top.heap.into_sorted_vec()
     };
+    let new_top = || TopK { limit, total: 0, heap: BinaryHeap::new(), all: Vec::new() };
+    let postings: u64 = work.iter().map(|w| w.1).sum();
+    let threads = if postings >= PARALLEL_POSTINGS { SEARCH_THREADS.min(work.len()) } else { 1 };
+    let tops: Vec<TopK> = if threads <= 1 {
+        let mut top = new_top();
+        for &(si, _) in &work {
+            score(si, &mut top);
+        }
+        vec![top]
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worker = || {
+            let mut top = new_top();
+            while let Some(&(si, _)) = work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                score(si, &mut top);
+            }
+            top
+        };
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = (1..threads).map(|_| sc.spawn(worker)).collect();
+            let mut tops = vec![worker()];
+            for h in handles {
+                // A panicking filter panics the search, as on one thread.
+                tops.push(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+            }
+            tops
+        })
+    };
+    let total = tops.iter().map(|t| t.total).sum();
+    let mut sorted: Vec<Cand> = tops.into_iter().flat_map(|t| if limit == 0 { t.all } else { t.heap.into_vec() }).collect();
+    sorted.sort_unstable();
+    if limit > 0 {
+        sorted.truncate(limit);
+    }
     (sorted.into_iter().map(|c| Hit { key: c.key, score: c.score, terms: c.terms }).collect(), total)
 }
 
@@ -323,8 +392,18 @@ struct Scratch {
     dirty: bool,
 }
 
-thread_local! {
-    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+/// Idle accumulators, shared by the threads that score sources (which
+/// are started per query), so their arrays are allocated once. Emptied by
+/// [`release_scratch`] when the index goes idle.
+static SCRATCH: std::sync::Mutex<Vec<Scratch>> = std::sync::Mutex::new(Vec::new());
+/// Idle accumulators kept at most, and the largest source (documents)
+/// whose accumulators are kept (16 bytes per document).
+const SCRATCH_KEPT: usize = SEARCH_THREADS;
+const SCRATCH_MAX_DOCS: usize = 1 << 17;
+
+/// Frees the idle accumulators.
+pub fn release_scratch() {
+    SCRATCH.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 struct Ctx<'a, 'b> {
@@ -334,7 +413,7 @@ struct Ctx<'a, 'b> {
     avgdl: f64,
     dead: &'a Bitmap,
     plan: &'a Plan<'a>,
-    filter: &'a dyn Fn(DocKey) -> bool,
+    filter: &'a (dyn Fn(DocKey) -> bool + Sync),
 }
 
 impl Ctx<'_, '_> {
@@ -354,11 +433,14 @@ impl Ctx<'_, '_> {
             });
             return;
         }
-        // A re-entrant call (from the filter) gets fresh buffers.
-        SCRATCH.with(|cell| match cell.try_borrow_mut() {
-            Ok(mut s) => self.accumulate(n, &dl, &key, top, &mut s),
-            Err(_) => self.accumulate(n, &dl, &key, top, &mut Scratch::default()),
-        });
+        // Taken out of the pool while in use, so a re-entrant call (from
+        // the filter) gets other buffers.
+        let mut s = SCRATCH.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
+        self.accumulate(n, &dl, &key, top, &mut s);
+        let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < SCRATCH_KEPT && s.acc.len() <= SCRATCH_MAX_DOCS {
+            pool.push(s);
+        }
     }
 
     fn accumulate(&self, n: usize, dl: &impl Fn(u32) -> u32, key: &impl Fn(u32) -> u64, top: &mut TopK, s: &mut Scratch) {
@@ -379,20 +461,31 @@ impl Ctx<'_, '_> {
         s.dirty = true;
         let Scratch { acc, mask, touched, dirty } = s;
         touched.clear();
+        let avgdl = self.avgdl;
         for (ti, r) in self.resolved.iter().enumerate() {
             let idf = self.idfs[ti];
             let (word, bit) = (ti / 64, 1u64 << (ti % 64));
-            r[self.si].for_each(|d, tf| {
-                let i = d as usize;
-                if i >= n || (has_dead && self.dead.get(d)) {
-                    return;
+            r[self.si].for_each_batch(|batch| {
+                for &(d, tf) in batch {
+                    let i = d as usize;
+                    if i >= n || (has_dead && self.dead.get(d)) {
+                        continue;
+                    }
+                    if stride == 1 {
+                        // Up to 64 terms: one mask word per document.
+                        if mask[i] == 0 {
+                            touched.push(d);
+                        }
+                        mask[i] |= bit;
+                    } else {
+                        let m = &mut mask[i * stride..(i + 1) * stride];
+                        if m.iter().all(|&x| x == 0) {
+                            touched.push(d);
+                        }
+                        m[word] |= bit;
+                    }
+                    acc[i] += bm25(idf, tf, dl(d), avgdl);
                 }
-                let m = &mut mask[i * stride..(i + 1) * stride];
-                if m.iter().all(|&x| x == 0) {
-                    touched.push(d);
-                }
-                m[word] |= bit;
-                acc[i] += bm25(idf, tf, dl(d), self.avgdl);
             });
         }
         for &d in touched.iter() {

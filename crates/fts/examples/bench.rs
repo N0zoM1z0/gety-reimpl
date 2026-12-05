@@ -5,7 +5,14 @@
 //! cargo run --release -p gy-fts --example bench -- query <dir>          # fresh process: open + queries
 //! cargo run --release -p gy-fts --example bench -- maintain <dir>       # merge an existing index
 //! cargo run --release -p gy-fts --example bench -- micro <dir> [file]   # indexing cost breakdown, zstd ratios
+//! cargo run --release -p gy-fts --example bench -- search <dir> QUERY...  # the host's content stage per query
 //! ```
+//!
+//! `search` times what the host does for a content query on an existing
+//! index (e.g. `build/perf/home/data/fts` after `scripts/perf-run.sh`): the
+//! best 1000 documents by BM25, then for queries of two or more terms the
+//! proximity scan of the best 200 (reading their text, `min_interval`) on
+//! four threads.
 //!
 //! The corpus mixes English-like text (Zipf-distributed pseudo-words from a
 //! 30 k vocabulary) and Chinese (Zipf over 3 500 characters), 2–10 KB per
@@ -257,6 +264,42 @@ fn query(dir: &Path) {
     println!("RSS after maintain (idle) {:.1} MB, heap estimate {:.1} MB", rss_mb(), idx.stats().memory_bytes as f64 / 1e6);
 }
 
+fn search(dir: &Path, queries: &[String]) {
+    let idx = Index::open(dir).unwrap();
+    let all = |_: u64| true;
+    for text in queries {
+        let q = Query::parse(text);
+        let (mut bm, mut rr) = (Vec::new(), Vec::new());
+        for _ in 0..30 {
+            let t = Instant::now();
+            let (hits, _) = idx.search(&q, &all, 1000);
+            bm.push(t.elapsed());
+            let t = Instant::now();
+            if q.terms().len() >= 2 {
+                let keys: Vec<u64> = hits.iter().take(200).filter(|h| h.terms >= 2).map(|h| h.key).collect();
+                std::hint::black_box(idx.map_contents(&keys, 4, &|text, _| gy_text::min_interval(text, &q)));
+            }
+            rr.push(t.elapsed());
+        }
+        let (hits, _) = idx.search(&q, &all, 1000);
+        let keys: Vec<u64> = hits.iter().take(200).filter(|h| h.terms >= 2).map(|h| h.key).collect();
+        let mut rd = Vec::new();
+        for _ in 0..30 {
+            let t = Instant::now();
+            std::hint::black_box(idx.map_contents(&keys, 4, &|text, _| text.len()));
+            rd.push(t.elapsed());
+        }
+        println!(
+            "{text:<24} bm25 p50 {:5.2} ms min {:5.2} ms | re-rank p50 {:5.2} ms min {:5.2} ms (reading alone {:5.2} ms)",
+            pct(&mut bm, 0.5),
+            pct(&mut bm, 0.0),
+            pct(&mut rr, 0.5),
+            pct(&mut rr, 0.0),
+            pct(&mut rd, 0.5)
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = Path::new(args.get(2).map_or("target/gy-fts-bench", String::as_str)).to_path_buf();
@@ -316,6 +359,7 @@ fn main() {
         }
         Some("build") => build(&dir, args.get(3).and_then(|n| n.parse().ok()).unwrap_or(100_000)),
         Some("query") => query(&dir),
+        Some("search") => search(&dir, &args[3..]),
         Some("maintain") => {
             let idx = Index::open(&dir).unwrap();
             let t = Instant::now();

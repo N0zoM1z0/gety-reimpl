@@ -392,3 +392,33 @@ fn map_contents_reads_every_source_once_per_block() {
     let (h, _) = idx.search(&Query::parse("ipsum dolor"), &|_| true, 5);
     assert!(!h.is_empty() && h.iter().all(|x| x.terms == 2));
 }
+
+#[test]
+fn parallel_scoring_matches_one_segment() {
+    // Over 64 Ki postings in three segments: scored on several threads.
+    let (a_dir, b_dir) = (TempDir::new("par-a"), TempDir::new("par-b"));
+    let (a, b) = (Index::open(a_dir.path()).unwrap(), Index::open(b_dir.path()).unwrap());
+    let n = 72_000u64;
+    for i in 0..n {
+        let text = format!("alpha beta w{} {} gamma{}", i % 97, if i % 3 == 0 { "alpha alpha" } else { "" }, i % 7);
+        a.upsert(i, &text, Format::Plain).unwrap();
+        b.upsert(i, &text, Format::Plain).unwrap();
+        if (i + 1) % 24_000 == 0 {
+            a.commit().unwrap();
+        }
+    }
+    b.commit().unwrap();
+    assert_eq!((a.stats().segments, b.stats().segments), (3, 1));
+    let odd = |k: u64| k % 2 == 1;
+    for q in ["alpha beta", "alpha gamma3", "beta", "w1"] {
+        let q = Query::parse(q);
+        for limit in [0, 10, 1000] {
+            let (ra, rb) = (a.search(&q, &odd, limit), b.search(&q, &odd, limit));
+            assert_eq!(ra.1, rb.1);
+            assert_eq!(ra.0.len(), rb.0.len());
+            for (x, y) in ra.0.iter().zip(&rb.0) {
+                assert_eq!((x.key, x.score.to_bits(), x.terms), (y.key, y.score.to_bits(), y.terms));
+            }
+        }
+    }
+}

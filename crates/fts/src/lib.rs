@@ -87,11 +87,13 @@
 //! stored union, else the dictionary's range scan and a union of the
 //! expansions) and computes exact live document frequencies (the
 //! dictionary's df when a segment has no tombstones, a count otherwise).
-//! Phase 2 is term-at-a-time per source with dense per-thread score
-//! accumulators and term masks: every posting is visited once (the exact
-//! total count needs the whole union anyway), then one pass over the
-//! touched documents applies the boolean match, the host's filter and a
-//! bounded heap. A single-term query skips the accumulators.
+//! Phase 2 is term-at-a-time per source with dense score accumulators and
+//! term masks (pooled across queries): every posting is visited once (the
+//! exact total count needs the whole union anyway), decoded in batches of
+//! 256, then one pass over the touched documents applies the boolean
+//! match, the host's filter and a bounded heap. A single-term query skips
+//! the accumulators. Queries with 64 Ki postings or more score sources on
+//! up to four threads, each into its own heap, merged exactly.
 //!
 //! # Concurrency
 //!
@@ -522,9 +524,10 @@ impl Index {
 
     /// Top `limit` documents (0 = all) by BM25 among those matching `q` and
     /// accepted by `filter`, and the number of such documents. `filter` is
-    /// called once per matching document while the index is read-locked:
-    /// it must not modify this index.
-    pub fn search(&self, q: &gy_text::Query, filter: &dyn Fn(DocKey) -> bool, limit: usize) -> (Vec<Hit>, usize) {
+    /// called once per matching document, possibly from several threads at
+    /// once (large queries score segments in parallel), while the index is
+    /// read-locked: it must not modify this index.
+    pub fn search(&self, q: &gy_text::Query, filter: &(dyn Fn(DocKey) -> bool + Sync), limit: usize) -> (Vec<Hit>, usize) {
         let g = self.read();
         let mut srcs: Vec<SrcRef<'_>> = g.sources.iter().map(|s| SrcRef { view: s.view(), dead: &s.dead }).collect();
         srcs.push(SrcRef { view: View::Mem(&g.active), dead: &g.active_dead });
@@ -665,7 +668,8 @@ impl Index {
             };
             let Some(inputs) = inputs else {
                 remove_files(&mut garbage);
-                // Idle: hand mapped pages back to the system.
+                // Idle: hand mapped pages and search buffers back.
+                search::release_scratch();
                 for s in &self.read().sources {
                     if let Kind::Disk(seg) = &s.kind {
                         seg.release();

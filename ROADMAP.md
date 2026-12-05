@@ -87,12 +87,14 @@ tool. Feature-level status lives in
 Measured gaps and unfinished items, roughly by value. Numbers come from the
 gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
 
-- **Search latency p99** (27 ms on 100 k documents, target 20 ms): the
-  proximity re-rank reads and re-tokenises up to 200 candidates for
-  multi-word queries (`crates/runtime/src/lib.rs`, `Fts::search`). Options:
-  positional postings for the query terms only, a smaller re-rank window,
-  or an early exit once the bonus bound cannot change the visible page.
-  `GY_TRACE=1` prints per-stage timings.
+- **Search latency**: p99 11.5 ms on 100 k documents (target 20 ms, met;
+  `docs/performance-baseline.md`). What remains of a multi-word query is
+  BM25 (~2 ms) and the proximity re-rank (~3 ms), which decompresses and
+  re-tokenises up to 200 candidates. That cost grows with document size
+  (a 100 KB PDF text is read whole), so large real corpora can be slower
+  than the synthetic one. The structural fix is positions in the postings
+  (no text reads, and the bonus for every match as the reference computes
+  it) at the cost of a larger index; not started.
 - **Lexical order** (26/41 identical): the rest are title ties the
   reference breaks arbitrarily per process (not reproducible) and
   three-term content weights the BM25 probe does not pin down
