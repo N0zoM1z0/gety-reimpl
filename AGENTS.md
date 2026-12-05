@@ -40,10 +40,11 @@ for the status of every phase and the **Open work** list, and
     hidden self-test (`crates/app/tests/hidden_selftest.rs`). Never
     register a global hotkey or tray icon in tests.
   - Use a temporary `GY_HOME` for anything that starts a host.
-- **Keep the machine responsive.** Builds use 2 jobs (`.cargo/config.toml`;
-  add `nice -n 10` for long builds), benchmarks and model tests use one or
-  two threads, and no more than one or two background jobs or agents run
-  at a time.
+- **Keep the machine responsive and the disk small.** Builds use 2 jobs
+  (`.cargo/config.toml`; `-j 1` and `nice -n 19` while the machine is
+  busy), benchmarks and model tests use one or two threads, and no more
+  than one background job runs at a time. Build, lint and test with
+  `--release` only: a debug `target/` grows to several gigabytes.
 
 ## Environment
 
@@ -80,10 +81,10 @@ for the status of every phase and the **Open work** list, and
 ## Everyday commands
 
 ```bash
-cargo clippy --workspace --all-targets                         # must stay warning-free
-cargo test --workspace --exclude gy-infer                      # debug; model tests are release-only
-cargo test --release -p gy-infer -p gy-ocr                     # parity / OCR tests (need re-cache models)
-cargo clippy --target x86_64-pc-windows-gnu -p gy-app -p gy-cli
+# Release profile only: debug builds are not used (they cost gigabytes).
+cargo clippy --release --workspace --all-targets               # must stay warning-free
+cargo test --release --workspace                               # includes parity / OCR tests (need re-cache models)
+cargo clippy --release --target x86_64-pc-windows-gnu -p gy-app -p gy-cli
 GY_PDFIUM=$PWD/re-cache/pdfium-win/bin/pdfium.dll WSLENV=GY_PDFIUM/p \
   cargo test --release --target x86_64-pc-windows-gnu -p gy-app --test hidden_selftest -- --nocapture
 

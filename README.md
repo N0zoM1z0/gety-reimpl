@@ -114,8 +114,7 @@ docs/                     architecture, usage, inference, feature inventory, RE 
 ## Build
 
 ```bash
-cargo test --workspace --exclude gy-infer                # everything but the model parity tests (debug)
-cargo test --release -p gy-infer -p gy-ocr               # model tests (skip when models/fixtures are absent)
+cargo test --release --workspace                         # all tests; model tests skip when models/fixtures are absent
 cargo build --release --target x86_64-pc-windows-gnu     # Windows binaries from WSL2
 ./scripts/oracle-run.sh                                  # reference results on the synthetic corpus
 ./scripts/ours-run.sh [--semantic]                       # our results on the same corpus
