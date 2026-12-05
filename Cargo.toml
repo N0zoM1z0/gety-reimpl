@@ -20,6 +20,7 @@ members = [
     "crates/net",
     "crates/connect",
     "crates/infer",
+    "crates/ocr",
     "crates/app",
     "crates/integrate",
     "oracle",
@@ -41,6 +42,7 @@ gy-ntfs = { path = "crates/ntfs" }
 gy-search = { path = "crates/search" }
 gy-text = { path = "crates/text" }
 gy-infer = { path = "crates/infer" }
+gy-ocr = { path = "crates/ocr" }
 gy-integrate = { path = "crates/integrate" }
 gy-fts = { path = "crates/fts" }
 gy-extract = { path = "crates/extract" }
