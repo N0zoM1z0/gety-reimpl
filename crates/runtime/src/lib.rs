@@ -8,6 +8,7 @@
 
 pub mod assets;
 pub mod models;
+pub mod ocr;
 pub mod pdfium;
 pub mod power;
 
@@ -24,6 +25,7 @@ struct FileExtractor {
     pdfium_dir: Option<PathBuf>,
     /// Last install attempt; also serialises concurrent attempts.
     pdfium_tried: std::sync::Mutex<Option<std::time::Instant>>,
+    ocr: ocr::OcrEngine,
 }
 
 impl FileExtractor {
@@ -55,6 +57,23 @@ fn pdfium_flat_name() -> &'static str {
 }
 
 impl Extractor for FileExtractor {
+    /// Images are recognised, and PDFs checked for scanned pages, in the
+    /// deep pass when OCR is on for their type.
+    fn has_deep(&self, ty: gy_catalog::FileType, ocr: bool) -> bool {
+        ocr && matches!(ty, gy_catalog::FileType::Image | gy_catalog::FileType::Pdf)
+    }
+
+    fn extract_deep(&self, path: &Path, ty: gy_catalog::FileType) -> Result<Extracted, String> {
+        match ty {
+            gy_catalog::FileType::Image => Ok(Extracted { text: self.ocr.image_text(path)?, ..Extracted::default() }),
+            gy_catalog::FileType::Pdf => {
+                let fast = self.extract(path, ty)?;
+                self.ocr.pdf_text(path, &self.opts, fast)
+            }
+            _ => self.extract(path, ty),
+        }
+    }
+
     fn extract(&self, path: &Path, ty: gy_catalog::FileType) -> Result<Extracted, String> {
         if ty == gy_catalog::FileType::Image {
             // Images have no text until OCR runs; they stay searchable by name.
@@ -282,7 +301,7 @@ pub fn parts(paths: &Paths) -> std::io::Result<Parts> {
     } else {
         None
     };
-    let extractor = FileExtractor { opts, pdfium_dir, pdfium_tried: std::sync::Mutex::new(None) };
+    let extractor = FileExtractor { opts, pdfium_dir, pdfium_tried: std::sync::Mutex::new(None), ocr: ocr::OcrEngine::new(paths.models()) };
     Ok(Parts { extractor: Some(Arc::new(extractor)), content: Some(content), semantic })
 }
 

@@ -184,6 +184,17 @@ indexes) with a SHA-256 manifest; known models are also checked against
 their pinned hashes. A moved data folder is found again through
 `data-location.txt` in the profile.
 
+### OCR
+
+Images and the pages of PDFs that have no text layer (scans) are
+recognised in a second, deep pass after their files are indexed: one
+background-priority thread, paused with `gy index pause` or on battery
+when battery saver is preferred; `gy status` counts the documents still
+awaiting it. Turn it off with `gy config set general.ocr.enabled false`
+or per type through `file_type_policies.<type>.ocr`. Recognition uses
+the open PP-OCRv5 mobile models (Latin and Chinese scripts, ~21 MB,
+fetched on first use) and needs no platform OCR.
+
 ### Data sharing
 
 `gy config set general.data_sharing_control ask_every_time` makes every

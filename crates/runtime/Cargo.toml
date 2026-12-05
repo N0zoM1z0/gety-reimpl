@@ -14,6 +14,7 @@ gy-extract.workspace = true
 gy-fts.workspace = true
 gy-embed.workspace = true
 gy-infer.workspace = true
+gy-ocr.workspace = true
 gy-net.workspace = true
 gy-semantic.workspace = true
 gy-vector.workspace = true

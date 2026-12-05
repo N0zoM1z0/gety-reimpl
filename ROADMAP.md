@@ -68,6 +68,6 @@ tool. Feature-level status lives in
 ## P6 — Extensibility and deep extraction
 
 - [x] Custom connectors compatible with the reference's Deno SDK and wire protocol (sandboxed runtime downloaded on demand): `gy-connect` + `gy-net`, spec in [07-connectors.md](docs/reverse-engineering/07-connectors.md).
-- [ ] OCR on the shared inference layer (open PP-OCRv5 models, cross-platform); scanned PDFs.
+- [x] OCR on the shared inference layer (open PP-OCRv5 models, cross-platform, `gy-ocr`): images and scanned PDF pages in the deep pass; a 1080p screenshot takes ~1.2–1.8 s on one background thread.
 - [x] HWP 5 and HWPX, legacy Office, ODF, EPUB, RTF.
 - [x] Cross-platform host: inotify/polling watchers, Unix sockets, the web UI; the desktop shell is Windows-only for now.

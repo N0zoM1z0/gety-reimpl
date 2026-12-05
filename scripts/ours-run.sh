@@ -51,6 +51,16 @@ if [[ -z "${MODEL_DIR}" && ${SEM} == 1 && -d re-cache/models/multilingual-e5-sma
   ln -sf "${ROOT_DIR}/re-cache/models/multilingual-e5-small/tokenizer.json" "${GY_HOME}/data/models/multilingual-e5-small/tokenizer.json"
   ln -sf "${ROOT_DIR}/re-cache/models/multilingual-e5-small/onnx/model_quantized.onnx" "${GY_HOME}/data/models/multilingual-e5-small/onnx/model_quantized.onnx"
 fi
+# Reuse cached OCR models too (images and scanned PDFs are recognised).
+for m in det rec; do
+  src="${ROOT_DIR}/re-cache/models/PP-OCRv5_mobile_${m}"
+  if [[ -d "${src}" ]]; then
+    mkdir -p "${GY_HOME}/data/models/pp-ocrv5-mobile-${m}"
+    for f in "${src}"/inference.onnx "${src}"/inference.yml; do
+      [[ -f "${f}" ]] && ln -sf "${f}" "${GY_HOME}/data/models/pp-ocrv5-mobile-${m}/"
+    done
+  fi
+done
 "${GY}" serve --api-port 0 2>build/ours/serve.log &
 trap '"${GY}" stop >/dev/null 2>&1 || true' EXIT
 for _ in $(seq 50); do "${GY}" status >/dev/null 2>&1 && break; sleep 0.2; done

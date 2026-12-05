@@ -43,7 +43,7 @@ Details and conditions: [docs/performance-baseline.md](docs/performance-baseline
 
 ## Status
 
-P0–P5 are done and P6 is mostly done (OCR in progress); see
+P0–P6 are done (a few desktop-app items remain); see
 [ROADMAP.md](ROADMAP.md) for each phase's gate and the honest results.
 Against the reference on the synthetic oracle corpus:
 
