@@ -13,6 +13,7 @@
 //! The extraction, full-text and semantic engines are plugged in through
 //! the traits of [`plug`].
 
+pub mod custom;
 pub mod engine;
 pub mod http;
 pub mod ipc;
@@ -24,6 +25,7 @@ pub mod rpc;
 pub mod search;
 pub mod settings;
 
+pub use custom::{CUSTOM_BIT, CustomDoc, CustomOp};
 pub use engine::{Engine, Parts, SourceConfig, Workspace};
 pub use paths::Paths;
 

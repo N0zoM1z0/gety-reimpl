@@ -11,6 +11,7 @@ rust-version.workspace = true
 gy-core.workspace = true
 gy-catalog.workspace = true
 gy-fs.workspace = true
+gy-matcher.workspace = true
 gy-search.workspace = true
 gy-text.workspace = true
 serde = { version = "1", features = ["derive"] }

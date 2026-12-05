@@ -32,6 +32,10 @@ pub struct SourceConfig {
     pub enabled: bool,
     #[serde(default)]
     pub created_at: String,
+    /// Connector-specific settings (custom connectors: package, version,
+    /// configuration, schedule, sync state).
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub extra: serde_json::Value,
 }
 
 fn yes() -> bool {
@@ -69,6 +73,7 @@ pub struct Engine {
     pub settings: Settings,
     pub keys: KeyStore,
     pub catalog: RwLock<Catalog>,
+    pub(crate) custom: crate::custom::Store,
     sources: RwLock<Vec<SourceConfig>>,
     workspaces: RwLock<Vec<Workspace>>,
     pub extractor: Option<Arc<dyn Extractor>>,
@@ -97,6 +102,8 @@ impl Engine {
         let keys = KeyStore::open(&paths.keys());
         let sources: Vec<SourceConfig> = read_json(&paths.connectors()).unwrap_or_default();
         let workspaces: Vec<Workspace> = read_json(&paths.workspaces()).unwrap_or_default();
+        let custom_ids: Vec<String> = sources.iter().filter(|s| s.kind == "custom").map(|s| s.id.clone()).collect();
+        let custom = crate::custom::CustomStore::load(&paths.data, &custom_ids);
         let mut catalog = Catalog::load(&paths.catalog()).unwrap_or_default();
         catalog.set_policies(&settings.policies());
         let e = Arc::new_cyclic(|me| Engine {
@@ -105,6 +112,7 @@ impl Engine {
             settings,
             keys,
             catalog: RwLock::new(catalog),
+            custom: RwLock::new(custom),
             sources: RwLock::new(sources),
             workspaces: RwLock::new(workspaces),
             extractor: parts.extractor,
@@ -180,14 +188,14 @@ impl Engine {
             let roots: Vec<EntryId> = cat.roots().collect();
             for r in roots {
                 let name = cat.name(r).to_string();
-                let wanted = sources.iter().any(|s| s.enabled && s.path.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(&name));
+                let wanted = sources.iter().any(|s| s.enabled && s.kind != "custom" && s.path.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(&name));
                 if !wanted {
                     changes.extend(cat.remove_tree(r).into_iter().map(Change::Removed));
                 }
             }
         }
         self.apply(&changes);
-        for s in sources.iter().filter(|s| s.enabled) {
+        for s in sources.iter().filter(|s| s.enabled && s.kind != "custom") {
             if self.source_root(s).is_none() {
                 self.walk_source(s);
             } else {
@@ -332,6 +340,7 @@ impl Engine {
             path: canon,
             enabled: true,
             created_at: crate::now_rfc3339(),
+            extra: serde_json::Value::Null,
         };
         sources.push(s.clone());
         write_json(&self.paths.connectors(), &*sources).map_err(|e| e.to_string())?;
@@ -342,7 +351,38 @@ impl Engine {
         Ok(s)
     }
 
+    /// Register a custom connector (its runtime delivers the documents).
+    pub fn add_custom_source(&self, id: &str, name: &str, extra: serde_json::Value) -> Result<SourceConfig, String> {
+        let mut sources = self.sources.write().unwrap();
+        if sources.iter().any(|s| s.id == id || s.name.eq_ignore_ascii_case(name)) {
+            return Err(format!("a connector named {name} ({id}) already exists"));
+        }
+        let s = SourceConfig {
+            id: id.to_string(),
+            kind: "custom".into(),
+            name: name.to_string(),
+            path: String::new(),
+            enabled: true,
+            created_at: crate::now_rfc3339(),
+            extra,
+        };
+        sources.push(s.clone());
+        write_json(&self.paths.connectors(), &*sources).map_err(|e| e.to_string())?;
+        Ok(s)
+    }
+
+    /// Replace a connector's `extra` settings.
+    pub fn set_source_extra(&self, id: &str, extra: serde_json::Value) -> Result<(), String> {
+        let mut sources = self.sources.write().unwrap();
+        let s = sources.iter_mut().find(|s| s.id == id).ok_or_else(|| format!("no connector {id}"))?;
+        s.extra = extra;
+        write_json(&self.paths.connectors(), &*sources).map_err(|e| e.to_string())
+    }
+
     pub fn remove_source(&self, id: &str) -> Result<bool, String> {
+        if self.sources().iter().any(|s| s.id == id && s.kind == "custom") {
+            self.custom_clear(id).map_err(|e| e.to_string())?;
+        }
         let mut sources = self.sources.write().unwrap();
         let before = sources.len();
         sources.retain(|s| s.id != id);

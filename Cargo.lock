@@ -44,6 +44,7 @@ dependencies = [
  "gy-catalog",
  "gy-core",
  "gy-fs",
+ "gy-matcher",
  "gy-search",
  "gy-text",
  "libc",

@@ -156,3 +156,41 @@ fn restart_keeps_the_index() {
     e.stop();
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn custom_connector_documents() {
+    let (e, base, _docs) = setup("custom");
+    e.add_custom_source("acme-notes", "Acme Notes", json!({"package": "local"})).unwrap();
+    e.custom_apply("acme-notes", vec![
+        gy_host::CustomOp::Upsert(gy_host::CustomDoc {
+            id: "n1".into(), title: "Quarterly planning".into(), doc_type: "acme:note".into(), updated_at: "2026-11-30T10:00:00Z".into(),
+            content: Some("Budget for the galaxy observatory".into()), markdown: false, url: Some("https://acme.example/n1".into()), metadata: Value::Null,
+        }),
+        gy_host::CustomOp::Upsert(gy_host::CustomDoc {
+            id: "n2".into(), title: "Other".into(), doc_type: "acme:note".into(), updated_at: String::new(),
+            content: Some("nothing".into()), markdown: false, url: None, metadata: Value::Null,
+        }),
+    ]).unwrap();
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "galaxy"}}));
+    assert_eq!(r["result"]["total_count"], 1, "{r}");
+    let hit = &r["result"]["results"][0];
+    assert_eq!(hit["connector_id"], "acme-notes");
+    assert_eq!(hit["doc_id"], "n1");
+    assert_eq!(hit["meta_info"]["doc_link"]["data"], "https://acme.example/n1");
+    let r = e.dispatch(&json!({"method": "search", "params": {"query": "quarterly", "connectors": ["Acme Notes"]}}));
+    assert_eq!(r["result"]["results"][0]["matched_strategies"], 1, "{r}");
+    let r = e.dispatch(&json!({"method": "doc.get", "params": {"connector_id": "acme-notes", "doc_id": "n1"}}));
+    assert_eq!(r["result"]["content"], "Budget for the galaxy observatory");
+    e.custom_apply("acme-notes", vec![gy_host::CustomOp::Delete("n1".into())]).unwrap();
+    assert_eq!(e.dispatch(&json!({"method": "search", "params": {"query": "galaxy"}}))["result"]["total_count"], 0);
+    assert_eq!(e.custom_count("acme-notes"), 1);
+    e.stop();
+    drop(e);
+    // Persisted across restarts.
+    let parts = Parts { extractor: Some(Arc::new(TextExtractor)), content: Some(Arc::new(MemIndex::default())), semantic: None };
+    let e = Engine::open(Paths::at(base.join("profile")), parts).unwrap();
+    assert_eq!(e.custom_count("acme-notes"), 1);
+    assert_eq!(e.dispatch(&json!({"method": "connector.remove", "params": {"id": "acme-notes"}}))["result"]["removed"], true);
+    assert_eq!(e.custom_count("acme-notes"), 0);
+    let _ = std::fs::remove_dir_all(base);
+}

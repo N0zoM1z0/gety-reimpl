@@ -39,6 +39,13 @@ pub struct SearchParams {
     pub workspace: Option<String>,
 }
 
+/// Which custom-connector documents a request may return.
+struct CustomScope {
+    include: bool,
+    /// Allowed custom connector ids (empty = all).
+    connectors: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct SearchError {
     pub kind: &'static str,
@@ -48,7 +55,7 @@ pub struct SearchError {
 impl Engine {
     /// Build the scope of a request (workspace sections joined with the
     /// request's own filters).
-    fn scope_for(&self, p: &SearchParams, cat: &Catalog) -> Result<Scope, SearchError> {
+    fn scope_for(&self, p: &SearchParams, cat: &Catalog) -> Result<(Scope, CustomScope), SearchError> {
         let mut connectors = p.connectors.clone();
         let mut folders = p.folders.clone();
         let mut exts = p.extensions.clone();
@@ -67,20 +74,27 @@ impl Engine {
             }
         }
         let mut scope = Scope::default();
+        let mut custom = CustomScope { include: folders.iter().all(|f| f.is_empty()), connectors: Vec::new() };
         let sources = self.sources();
+        let mut requested = false;
         for c in connectors.iter().flat_map(|c| c.split(',')).map(str::trim).filter(|c| !c.is_empty()) {
+            requested = true;
             let Some(s) = sources.iter().find(|s| s.id == c || s.name.eq_ignore_ascii_case(c)) else {
-                scope.empty = true;
                 continue;
             };
+            if s.kind == "custom" {
+                custom.connectors.push(s.id.clone());
+                continue;
+            }
             if let Some(r) = gy_fs::find_root(cat, Path::new(&s.path)) {
                 scope.roots.push(r);
-            } else {
-                scope.empty = true;
             }
         }
-        if !connectors.is_empty() && scope.roots.is_empty() {
+        if requested && scope.roots.is_empty() {
             scope.empty = true;
+        }
+        if requested && custom.connectors.is_empty() {
+            custom.include = false;
         }
         scope.extensions = exts.iter().flat_map(|e| e.split(',')).map(|e| e.trim().trim_start_matches('.').to_lowercase()).filter(|e| !e.is_empty()).collect();
         let mut any_folder = false;
@@ -106,7 +120,7 @@ impl Engine {
         if f.is_some() || t.is_some() {
             scope.updated = Some((f.unwrap_or(0), t.unwrap_or(u64::MAX)));
         }
-        Ok(scope)
+        Ok((scope, custom))
     }
 
     pub fn search(&self, p: &SearchParams) -> Result<Value, SearchError> {
@@ -117,14 +131,23 @@ impl Engine {
         let q = gy_text::Query::parse(&p.query);
 
         let cat = self.catalog.read().unwrap();
-        let scope = self.scope_for(p, &cat)?;
+        let (scope, cscope) = self.scope_for(p, &cat)?;
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
         let titles: Vec<u64> = if want("title") {
-            title::search(&cat, &p.query, &scope, threads).into_iter().take(PATH_LIMIT).map(|h| h.id as u64).collect()
+            let mut hits: Vec<(u64, i32, u64)> =
+                title::search(&cat, &p.query, &scope, threads).into_iter().take(PATH_LIMIT).map(|h| (h.id as u64, h.score, cat.mtime(h.id))).collect();
+            if cscope.include {
+                hits.extend(self.custom_titles(&p.query, &cscope.connectors, &scope.extensions, scope.updated));
+                hits.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+            }
+            hits.into_iter().take(PATH_LIMIT).map(|h| h.0).collect()
         } else {
             Vec::new()
         };
         let admits = |k: u64| {
+            if k & crate::custom::CUSTOM_BIT != 0 {
+                return cscope.include && self.custom_admits(k, &cscope.connectors, &scope.extensions, scope.updated);
+            }
             let id = k as EntryId;
             (id as usize) < cat.slots() && cat.is_doc(id) && (scope.is_unrestricted() || scope.admits(&cat, id))
         };
@@ -145,9 +168,10 @@ impl Engine {
             _ => (Vec::new(), "unavailable"),
         };
         let mut fused = fuse(&titles, &contents, &semantics);
+        let mtime_of = |k: u64| if k & crate::custom::CUSTOM_BIT != 0 { self.custom_doc(k).map(|d| d.2).unwrap_or(0) } else { cat.mtime(k as EntryId) };
         match (p.sort_by.as_deref(), p.sort_order.as_deref()) {
-            (Some("update_time"), Some("ascending")) => fused.sort_by_key(|f| cat.mtime(f.key as EntryId)),
-            (Some("update_time"), _) => fused.sort_by_key(|f| std::cmp::Reverse(cat.mtime(f.key as EntryId))),
+            (Some("update_time"), Some("ascending")) => fused.sort_by_key(|f| mtime_of(f.key)),
+            (Some("update_time"), _) => fused.sort_by_key(|f| std::cmp::Reverse(mtime_of(f.key))),
             (_, Some("ascending")) => fused.reverse(),
             _ => {}
         }
@@ -158,8 +182,10 @@ impl Engine {
             .skip(p.offset)
             .take(limit)
             .map(|f| {
-                let id = f.key as EntryId;
-                self.render_hit(&cat, id, &p.query, &q, f.score, f.strategies.0, now_ft)
+                if f.key & crate::custom::CUSTOM_BIT != 0 {
+                    return self.render_custom_hit(f.key, &p.query, &q, f.score, f.strategies.0, now_ft);
+                }
+                self.render_hit(&cat, f.key as EntryId, &p.query, &q, f.score, f.strategies.0, now_ft)
             })
             .collect();
         let summary = crate::keys::hex_of(&crate::keys::sha256(format!("{}{}", p.query, crate::now_rfc3339()).as_bytes()));
@@ -213,6 +239,46 @@ impl Engine {
         })
     }
 
+    fn render_custom_hit(&self, key: u64, raw: &str, q: &gy_text::Query, score: f64, strategies: u32, now_ft: u64) -> Value {
+        let Some((connector, doc, mtime)) = self.custom_doc(key) else { return Value::Null };
+        let hl: Vec<Value> = title::highlights(&doc.title, raw)
+            .into_iter()
+            .map(|r| json!({"utf16_range": {"start": gy_text::utf16_len(&doc.title[..r.start]), "end": gy_text::utf16_len(&doc.title[..r.end])}}))
+            .collect();
+        let snippets: Vec<Value> = match &self.content {
+            Some(c) if !q.is_empty() => c
+                .snippets(key, q, 2)
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "highlighted_text": {"text": s.text, "highlights": s.highlights.iter().map(|h| json!({"utf16_range": {"start": h.start, "end": h.end}})).collect::<Vec<_>>()},
+                        "utf16_chars_offset": s.utf16_offset,
+                        "utf16_chars_len": s.utf16_len,
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let tags = if now_ft.saturating_sub(mtime) < RECENT_SECS * 10_000_000 { json!([{"type": "recently_updated"}]) } else { Value::Null };
+        let link = match &doc.url {
+            Some(u) => json!({"type": "url", "data": u}),
+            None => Value::Null,
+        };
+        json!({
+            "connector_id": connector,
+            "connector_type_key": "custom",
+            "doc_id": doc.id,
+            "doc_type": doc.doc_type,
+            "content_format": if doc.markdown { "markdown" } else { "plaintext" },
+            "title": {"text": doc.title, "highlights": hl},
+            "update_time": gy_core::time::filetime_to_rfc3339(mtime, crate::local_offset_secs(gy_core::time::filetime_to_unix(mtime) as i64)),
+            "snippets": snippets,
+            "matched_strategies": strategies,
+            "match_score": score as f32 as f64,
+            "meta_info": {"doc_link": link, "tags": tags},
+        })
+    }
+
     /// Resolve `(connector_id, doc_id)` to a catalog row.
     pub fn find_doc(&self, connector: &str, doc: &str) -> Option<EntryId> {
         let s = self.sources().into_iter().find(|s| s.id == connector || s.name.eq_ignore_ascii_case(connector))?;
@@ -225,6 +291,21 @@ impl Engine {
     /// Full document for `doc` / `GetDoc`: content (optionally a page range
     /// or a character offset window) and metadata.
     pub fn get_doc(&self, connector: &str, doc: &str, page_start: Option<usize>, page_end: Option<usize>, offset: Option<usize>) -> Result<Value, SearchError> {
+        if let Some(src) = self.sources().into_iter().find(|s| (s.id == connector || s.name.eq_ignore_ascii_case(connector)) && s.kind == "custom") {
+            let key = self.custom_key(&src.id, doc).ok_or(SearchError { kind: "resource_not_found", message: format!("no document {doc} in {connector}") })?;
+            let (_, d, mtime) = self.custom_doc(key).ok_or(SearchError { kind: "resource_not_found", message: "gone".into() })?;
+            let (text, md) = self.content.as_ref().and_then(|c| c.content(key)).unwrap_or_default();
+            let body: String = match offset {
+                Some(o) => text.chars().skip(o).collect(),
+                None => text,
+            };
+            return Ok(json!({
+                "connector_id": src.id, "doc_id": d.id, "title": d.title, "doc_type": d.doc_type,
+                "content_format": if md { "markdown" } else { "plaintext" },
+                "update_time": gy_core::time::filetime_to_rfc3339(mtime, crate::local_offset_secs(gy_core::time::filetime_to_unix(mtime) as i64)),
+                "url": d.url, "metadata": d.metadata, "content": body,
+            }));
+        }
         let id = self.find_doc(connector, doc).ok_or(SearchError { kind: "resource_not_found", message: format!("no document {doc} in {connector}") })?;
         let cat = self.catalog.read().unwrap();
         let (text, md) = self.content.as_ref().and_then(|c| c.content(id as u64)).unwrap_or_default();
