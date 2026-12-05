@@ -117,5 +117,6 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
   keys yet (the wheel scrolls).
 - **Other platforms**: no native desktop shell outside Windows (the host
   and its web UI run everywhere); `gy-infer` has no NEON kernels.
-- **Index size** against the reference database on the same corpus is not
-  measured.
+- **Index size**: 41 MB against the reference's 162–170 MB on the same
+  real-document corpus (full text only; `docs/performance-baseline.md`).
+  Not compared with embeddings (the reference adds 384 bytes per chunk).

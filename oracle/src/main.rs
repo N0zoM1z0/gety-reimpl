@@ -9,7 +9,14 @@
 //! ```text
 //! gy-oracle run   --corpus <dir> --queries <file> [-n N] [--semantic on|off|both] [--match-scope S] [--work <dir>]
 //! gy-oracle serve [--work <dir>] [--for <seconds>]      # keep a host up for manual CLI use
+//! gy-oracle index --corpus <dir> [--work <dir>]        # full text only (AI indexing paused), then the on-disk size
 //! ```
+//!
+//! `index` pauses AI indexing (semantic and OCR) before adding the corpus,
+//! waits until every file is extracted and prints the size of every file
+//! of the profile's data directory (`size <bytes> <relative path>`): the
+//! reference's full-text index without embeddings, for size comparisons.
+//! It runs no search.
 
 #[cfg(windows)]
 mod host;
@@ -99,7 +106,8 @@ mod win {
         io::Error::other(
             "usage: gy-oracle run --corpus <dir> --queries <file> [-n N] [--semantic on|off|both] [--match-scope S] \
              [--work <dir>] [--gety <Gety.exe>] [--models-from <dir>] [--timeout <s>]\n       \
-             gy-oracle serve [--work <dir>] [--for <seconds>]",
+             gy-oracle serve [--work <dir>] [--for <seconds>]\n       \
+             gy-oracle index --corpus <dir> [--work <dir>] [--timeout <s>]",
         )
     }
 
@@ -155,10 +163,10 @@ mod win {
     pub fn main() -> io::Result<()> {
         let o = parse()?;
         match o.cmd.as_str() {
-            "run" | "serve" => {}
+            "run" | "serve" | "index" => {}
             _ => return Err(usage()),
         }
-        if o.cmd == "run" && (o.corpus.is_none() || o.queries.is_none()) {
+        if (o.cmd == "run" && (o.corpus.is_none() || o.queries.is_none())) || (o.cmd == "index" && o.corpus.is_none()) {
             return Err(usage());
         }
         refuse_if_reference_running()?;
@@ -186,6 +194,16 @@ mod win {
         }
 
         let corpus = o.corpus.as_ref().unwrap();
+        if o.cmd == "index" {
+            cli.json(&["index", "pause"])?;
+            let t = Instant::now();
+            ensure_connector(&cli, corpus)?;
+            wait_extracted(&cli, &host, o.timeout)?;
+            eprintln!("gy-oracle: full text indexed in {:.1} s (AI indexing paused)", t.elapsed().as_secs_f64());
+            println!("status={}", cli.json(&["status"])?);
+            report_sizes(&data, &data)?;
+            return Ok(());
+        }
         ensure_connector(&cli, corpus)?;
         // Index at full speed; the reference refuses on battery power, which
         // only makes the run slower.
@@ -221,7 +239,8 @@ mod win {
         if !settings.exists() {
             std::fs::write(&settings, SEED_SETTINGS)?;
         }
-        if let Some(from) = &o.models_from {
+        // An index-only run never embeds: no model needed.
+        if let Some(from) = o.models_from.as_ref().filter(|_| o.cmd != "index") {
             let src = from.join(r"gety-ai\gety-embed-v0");
             let dst = data.join(r"models\gety-ai\gety-embed-v0");
             if src.is_dir() && !dst.exists() {
@@ -367,6 +386,49 @@ mod win {
             }
             std::thread::sleep(Duration::from_secs(2));
         }
+    }
+
+    /// Waits until every file is scanned and extracted (AI indexing paused):
+    /// nothing pending and the file count unchanged for three polls.
+    fn wait_extracted(cli: &Cli, host: &HiddenHost, limit: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        std::thread::sleep(Duration::from_secs(3));
+        let (mut last, mut stable) = (String::new(), 0);
+        loop {
+            let st = wait_status(cli, host, Duration::from_secs(30))?;
+            let ix = &st["indexing"];
+            let summary = format!("files={} pending_extract={} paused={}", ix["files"], ix["pending_extract"], ix["paused"]);
+            if summary == last && ix["pending_extract"].as_u64() == Some(0) && ix["files"].as_u64().unwrap_or(0) > 0 {
+                stable += 1;
+                if stable >= 3 {
+                    return Ok(());
+                }
+            } else {
+                stable = 0;
+            }
+            if summary != last {
+                eprintln!("gy-oracle: {summary}");
+                last = summary;
+            }
+            if start.elapsed() > limit {
+                return Err(io::Error::other("timed out waiting for extraction to finish"));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// `size <bytes> <path relative to root>` for every file below `dir`.
+    fn report_sizes(root: &Path, dir: &Path) -> io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let p = e.path();
+            if e.file_type()?.is_dir() {
+                report_sizes(root, &p)?;
+            } else {
+                println!("size {} {}", e.metadata()?.len(), p.strip_prefix(root).unwrap_or(&p).display());
+            }
+        }
+        Ok(())
     }
 
     /// One JSON line per (query, semantic mode) on stdout.

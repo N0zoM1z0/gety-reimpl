@@ -105,6 +105,17 @@ the freed buffers in glibc's per-thread arenas. Fixes (2026-12-05):
 - The Linux host caps glibc at four malloc arenas and trims the heap 3 s
   after the last search.
 
+The reference on the same corpus (`gy-oracle index`: AI indexing paused
+before the folder is added, so only scanning and text extraction run;
+no search): its database holds 162 MB plus a 7.8 MB write-ahead log —
+the documents table with the plain text 100.4 MB, the FTS5 index 33.4
+MB, PDF layout blocks 18.8 MB, 65 k semantic chunk rows still without
+embeddings ~5 MB. Ours is 41 MB (compressed text and postings 40 MB,
+catalog 1.4 MB): 24 % of the reference's database, 30 % of its text and
+full-text tables. It took the reference 21 minutes on the Windows host
+(reading from the temp folder, AI paused) against our 21–34 s on WSL2's
+ext4 — not a like-for-like timing.
+
 ## Targets
 
 | Metric | Target |
@@ -113,6 +124,6 @@ the freed buffers in glibc's per-thread arenas. Fixes (2026-12-05):
 | Host private memory while embedding | < 150 MB — met (53 MB) |
 | Title + content query, 100 k documents (p99) | < 20 ms — met (11–14 ms; 27 ms before 2026-12-05 under heavier load); real-document corpus 31 ms |
 | Semantic query including query embedding (p99, CPU) | < 40 ms — met (≤ 10 ms on 101 documents) |
-| Index size on disk vs reference database (text-heavy corpus) | ≤ 50 % — not compared on the same corpus yet |
+| Index size on disk vs reference database (text-heavy corpus) | ≤ 50 % — met: 41 MB vs 162–170 MB on the real-document corpus (24 %; 30 % of its text and full-text tables) |
 | Embedding throughput vs reference ONNX Runtime CPU | ≥ 1× — met (1.3–2×) |
 | Cold start → host ready (100 k documents) | < 300 ms — met when the machine is not saturated (40–160 ms) |
