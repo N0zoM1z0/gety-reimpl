@@ -322,6 +322,58 @@ fn pax_path(data: &[u8]) -> Option<String> {
     None
 }
 
+/// Write the regular files `files` (relative to `root`, `/`-separated in
+/// the archive) as a gzip-compressed ustar archive at `dest`. Names longer
+/// than ustar's 100 bytes are split into its prefix field.
+pub fn write_tgz(dest: &Path, root: &Path, files: &[PathBuf]) -> Result<(), String> {
+    use std::io::Write;
+    let f = std::fs::File::create(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+    let mut gz = flate2::write::GzEncoder::new(io::BufWriter::new(f), flate2::Compression::fast());
+    for rel in files {
+        let name = rel.to_string_lossy().replace('\\', "/");
+        let path = root.join(rel);
+        let size = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+        gz.write_all(&ustar_header(&name, size)?).map_err(|e| e.to_string())?;
+        let mut src = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let n = io::copy(&mut src, &mut gz).map_err(|e| e.to_string())?;
+        if n != size {
+            return Err(format!("{} changed while being packed", path.display()));
+        }
+        let pad = (padded(size) - size) as usize;
+        gz.write_all(&vec![0u8; pad]).map_err(|e| e.to_string())?;
+    }
+    gz.write_all(&[0u8; 1024]).map_err(|e| e.to_string())?;
+    gz.finish().and_then(|mut w| w.flush()).map_err(|e| e.to_string())
+}
+
+fn ustar_header(name: &str, size: u64) -> Result<[u8; 512], String> {
+    let mut b = [0u8; 512];
+    let (prefix, base) = if name.len() <= 100 {
+        ("", name)
+    } else {
+        // Split at a '/' so that the prefix fits 155 bytes and the rest 100.
+        let cut = name.char_indices().filter(|&(i, c)| c == '/' && i <= 155 && name.len() - i - 1 <= 100).map(|(i, _)| i).next_back();
+        match cut {
+            Some(i) => (&name[..i], &name[i + 1..]),
+            None => return Err(format!("name too long for a tar archive: {name}")),
+        }
+    };
+    b[..base.len()].copy_from_slice(base.as_bytes());
+    b[100..108].copy_from_slice(b"0000644\0");
+    b[108..116].copy_from_slice(b"0000000\0");
+    b[116..124].copy_from_slice(b"0000000\0");
+    b[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    b[136..148].copy_from_slice(b"00000000000\0");
+    b[156] = b'0';
+    b[257..263].copy_from_slice(b"ustar\0");
+    b[263..265].copy_from_slice(b"00");
+    b[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+    b[148..156].copy_from_slice(b"        ");
+    let sum: u64 = b.iter().map(|&x| u64::from(x)).sum();
+    b[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    Ok(b)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -423,6 +475,18 @@ pub(crate) mod tests {
         extract_tgz(&d.join("plain.tgz"), &d.join("plain"), Limits::default()).unwrap();
         assert_eq!(std::fs::read(d.join("plain/lib/libx.so")).unwrap(), b"elf");
         assert_eq!(std::fs::read(d.join("plain/VERSION")).unwrap(), b"1");
+        // Our own writer round-trips, long names included.
+        let src = d.join("src");
+        let long = format!("{}/{}", "d".repeat(120), "f".repeat(90));
+        for (rel, body) in [("a.txt", "alpha"), ("sub/b.bin", "beta"), (long.as_str(), "long")] {
+            std::fs::create_dir_all(src.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(src.join(rel), body).unwrap();
+        }
+        let rels: Vec<PathBuf> = ["a.txt", "sub/b.bin", long.as_str()].iter().map(PathBuf::from).collect();
+        write_tgz(&d.join("mine.tgz"), &src, &rels).unwrap();
+        extract_tgz(&d.join("mine.tgz"), &d.join("mine"), Limits::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("mine/sub/b.bin")).unwrap(), "beta");
+        assert_eq!(std::fs::read_to_string(d.join("mine").join(&long)).unwrap(), "long");
         std::fs::write(d.join("evil.tgz"), tgz(&[("../x", b"1", b'0')])).unwrap();
         assert!(extract_tgz(&d.join("evil.tgz"), &d.join("evil"), Limits::default()).unwrap_err().contains("unsafe"));
         let _ = std::fs::remove_dir_all(d);

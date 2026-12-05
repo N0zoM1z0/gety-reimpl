@@ -167,6 +167,20 @@ gy config set general.semantic.model_dir "C:\Users\<you>\AppData\Roaming\ai.gety
 
 A vector store built with one model is rebuilt when the model changes.
 
+### Offline machines and moving the data folder
+
+```bash
+gy assets export assets.tar.gz      # on a machine with the models and runtimes downloaded
+gy assets import assets.tar.gz      # on the offline machine: every file is checked, then installed
+gy data where                       # the data folder in use
+gy stop && gy data move D:\gety-data # copy, check, switch, then remove the old folder
+```
+
+A package carries `models/` and `runtime/` only (no settings, keys or
+indexes) with a SHA-256 manifest; known models are also checked against
+their pinned hashes. A moved data folder is found again through
+`data-location.txt` in the profile.
+
 ### Data sharing
 
 `gy config set general.data_sharing_control ask_every_time` makes every

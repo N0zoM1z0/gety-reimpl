@@ -346,6 +346,38 @@ fn run(raw: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
             print(&a, &r, |_| println!("stopping"))
         }
         "mcp-proxy" => proxy::run(a.opt(&["--url"]), a.opt(&["--key"]).or_else(|| std::env::var("GY_MCP_KEY").ok()))?,
+        "data" => match sub {
+            "" | "where" => {
+                let p = Paths::default_location();
+                print(&a, &json!({"ok": true, "result": {"data_dir": p.data}}), |v| println!("{}", v["data_dir"].as_str().unwrap_or("")))
+            }
+            "move" => {
+                let to = Some(arg(1)).filter(|t| !t.is_empty()).ok_or("usage: gy data move <folder>")?;
+                if call(&a, "status", json!({})).is_ok() {
+                    return Err("the host is running; stop it first (`gy stop`, or quit the desktop app)".into());
+                }
+                let moved = Paths::default_location().move_data(std::path::Path::new(&to))?;
+                print(&a, &json!({"ok": true, "result": {"data_dir": moved.data}}), |v| println!("data folder moved to {}", v["data_dir"].as_str().unwrap_or("")))
+            }
+            _ => return Err("usage: gy data where|move <folder>".into()),
+        },
+        "assets" => {
+            let file = Some(arg(1)).filter(|f| !f.is_empty()).ok_or("usage: gy assets export|import <file.tar.gz>")?;
+            let paths = Paths::default_location();
+            match sub {
+                "export" => {
+                    let (n, bytes) = gy_runtime::assets::export(&paths, std::path::Path::new(&file))?;
+                    print(&a, &json!({"ok": true, "result": {"file": file, "files": n, "bytes": bytes}}), |v| {
+                        println!("packed {} files ({:.1} MB) into {}", v["files"], bytes as f64 / 1e6, v["file"].as_str().unwrap_or(""))
+                    })
+                }
+                "import" => {
+                    let n = gy_runtime::assets::import(&paths, std::path::Path::new(&file))?;
+                    print(&a, &json!({"ok": true, "result": {"files": n}}), |v| println!("installed {} files into {}", v["files"], paths.data.display()))
+                }
+                _ => return Err("usage: gy assets export|import <file.tar.gz>".into()),
+            }
+        }
         other => return Err(format!("unknown command `{other}` (see `gy --help`)").into()),
     };
     Ok(code)
@@ -369,4 +401,6 @@ Commands:
   serve      Run the host without the desktop app
   stop       Stop the running host
   mcp-proxy  Bridge a stdio MCP client to the host
+  data       Show (`data where`) or move (`data move <folder>`, host stopped) the data folder
+  assets     Export or import downloaded models and runtimes for offline machines
   dev        Developer commands (index, title, batch-title, stats)";

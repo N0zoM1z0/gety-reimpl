@@ -35,7 +35,7 @@ unlimited here.
 | | Unlimited GUI, CLI and MCP searches *(free; limited in the reference)* | P4 | by design | — |
 | **Indexing control** | Pause (for a period / until resumed), resume, boost, battery saver, thread priority | P4 | done (pause persists across restarts; OCR runs at background priority) | `gy-host` tests |
 | | Status: files, pending extraction, deep extraction, semantic progress, errors | P4 | done | `gy-host` tests |
-| | Rebuild a connector, offline asset packages, moving the data directory | P5 | rebuild done; offline packages and moving the data directory not yet | `gy-host` tests |
+| | Rebuild a connector, offline asset packages, moving the data directory | P5 | done: `connector rebuild`, `gy assets export/import` (hash-checked packages of models and runtimes), `gy data move` (host stopped; copy, check, switch, remove) | `gy-host`, `gy-runtime` and `gy-connect` tests |
 | **Desktop** | Global hotkey, tray, single instance, search window, result list | P5 | done (filters, snippets, strategy badges, paging) | `--screenshot`, app self-test on a private desktop |
 | | Document preview with highlights (text, Markdown, PDF, Office, spreadsheets, images) | P5 | extracted text with highlights for every type with text; images and system preview handlers not yet | app self-test |
 | | Open, reveal, copy file, drag out, system preview | P5 | open, reveal, copy path, copy file, Explorer context menu; drag out and system preview not yet | app self-test (recorded effects) |

@@ -6,6 +6,7 @@
 //! desktop app and `gy serve` go through here. Custom (Deno) connectors
 //! are attached with their scheduler (`gy-connect`).
 
+pub mod assets;
 pub mod models;
 pub mod pdfium;
 pub mod power;
