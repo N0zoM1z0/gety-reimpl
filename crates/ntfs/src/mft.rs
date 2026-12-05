@@ -30,6 +30,7 @@ pub const EXTEND_RECORD: u64 = 11;
 pub const FIRST_USER_RECORD: u64 = 16;
 
 const ATTR_STANDARD_INFORMATION: u32 = 0x10;
+const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_END: u32 = 0xFFFF_FFFF;
@@ -136,9 +137,7 @@ impl<R: Read + Seek> MftReader<R> {
         let mut summary = ScanSummary::default();
         let mut record_no: u64 = 0;
         let total_records = self.record_count();
-        // Extension records may carry the $FILE_NAME of a base record.
-        let mut pending_names: Vec<(u64, u64, String)> = Vec::new();
-        let mut base_meta: std::collections::HashMap<u64, (u32, u64, u16, u64)> = std::collections::HashMap::new();
+        let mut merge = Merge::default();
 
         for &(lcn, clusters) in &self.extents.clone() {
             let mut offset = lcn * bpc;
@@ -153,18 +152,7 @@ impl<R: Read + Seek> MftReader<R> {
                     }
                     summary.records += 1;
                     match parse_record(rec, self.geo.bytes_per_sector as usize) {
-                        Ok(Some(p)) => {
-                            if p.base != 0 {
-                                if let Some((parent, name)) = p.name {
-                                    pending_names.push((p.base, parent, name));
-                                }
-                            } else if let Some((parent, name)) = p.name {
-                                summary.entries += 1;
-                                f(MftEntry { record: record_no, sequence: p.sequence, parent, name, attributes: p.attributes, modified: p.modified, size: p.size });
-                            } else if p.in_use {
-                                base_meta.insert(record_no, (p.attributes, p.modified, p.sequence, p.size));
-                            }
-                        }
+                        Ok(Some(p)) => merge.add(record_no, p, &mut f, &mut summary),
                         Ok(None) => {}
                         Err(_) => summary.corrupt += 1,
                     }
@@ -174,14 +162,62 @@ impl<R: Read + Seek> MftReader<R> {
                 remaining -= n;
             }
         }
-        // Base records whose only $FILE_NAME lives in an extension record.
-        for (base, parent, name) in pending_names {
-            if let Some((attributes, modified, sequence, size)) = base_meta.remove(&base) {
+        merge.finish(&mut f, &mut summary);
+        Ok(summary)
+    }
+}
+
+/// Joins base records with their extension records. A base record with an
+/// `$ATTRIBUTE_LIST` (many names, a fragmented or large file) may keep its
+/// `$FILE_NAME` or the first segment of its unnamed `$DATA` in extension
+/// records, which can come before or after it in the MFT: such bases wait
+/// for the end of the scan. Every other base is emitted at once.
+#[derive(Default)]
+struct Merge {
+    deferred: std::collections::HashMap<u64, Parsed>,
+    ext_names: Vec<(u64, u64, String)>,
+    ext_sizes: std::collections::HashMap<u64, u64>,
+}
+
+impl Merge {
+    fn add(&mut self, record: u64, p: Parsed, f: &mut impl FnMut(MftEntry), summary: &mut ScanSummary) {
+        if p.base != 0 {
+            if let Some((parent, name)) = p.name {
+                self.ext_names.push((p.base, parent, name));
+            }
+            if let Some(size) = p.size {
+                self.ext_sizes.insert(p.base, size);
+            }
+            return;
+        }
+        match p.name {
+            Some((parent, name)) if !p.has_list => {
                 summary.entries += 1;
-                f(MftEntry { record: base, sequence, parent, name, attributes, modified, size });
+                f(MftEntry { record, sequence: p.sequence, parent, name, attributes: p.attributes, modified: p.modified, size: p.size.unwrap_or(0) });
+            }
+            _ if p.in_use => {
+                self.deferred.insert(record, p);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self, f: &mut impl FnMut(MftEntry), summary: &mut ScanSummary) {
+        for (base, parent, name) in self.ext_names {
+            if let Some(p) = self.deferred.get_mut(&base)
+                && p.name.is_none()
+            {
+                p.name = Some((parent, name));
             }
         }
-        Ok(summary)
+        let mut bases: Vec<(u64, Parsed)> = self.deferred.into_iter().collect();
+        bases.sort_unstable_by_key(|b| b.0);
+        for (record, p) in bases {
+            let Some((parent, name)) = p.name else { continue };
+            let size = p.size.or_else(|| self.ext_sizes.get(&record).copied()).unwrap_or(0);
+            summary.entries += 1;
+            f(MftEntry { record, sequence: p.sequence, parent, name, attributes: p.attributes, modified: p.modified, size });
+        }
     }
 }
 
@@ -204,7 +240,10 @@ struct Parsed {
     attributes: u32,
     modified: u64,
     sequence: u16,
-    size: u64,
+    /// Size of the unnamed `$DATA` when this record holds its first segment.
+    size: Option<u64>,
+    /// The record has an `$ATTRIBUTE_LIST`: attributes may live elsewhere.
+    has_list: bool,
 }
 
 /// Restore the update sequence: the last two bytes of every sector were
@@ -238,15 +277,22 @@ fn parse_record(rec: &mut [u8], sector: usize) -> io::Result<Option<Parsed>> {
     }
     let base = u64::from_le_bytes(rec[32..40].try_into().unwrap()) & 0x0000_FFFF_FFFF_FFFF;
     let sequence = u16::from_le_bytes([rec[16], rec[17]]);
-    let mut p = Parsed { in_use: true, base, name: None, attributes: 0, modified: 0, sequence, size: 0 };
+    let mut p = Parsed { in_use: true, base, name: None, attributes: 0, modified: 0, sequence, size: None, has_list: false };
     let mut best_ns = u8::MAX;
     for (ty, attr) in attributes(rec) {
+        if ty == ATTR_ATTRIBUTE_LIST {
+            p.has_list = true;
+            continue;
+        }
         if ty == ATTR_DATA && attr.len() >= 16 && attr[9] == 0 {
-            // Unnamed $DATA: non-resident real size @48, resident value length @16.
-            if attr[8] != 0 && attr.len() >= 56 {
-                p.size = u64::from_le_bytes(attr[48..56].try_into().unwrap());
+            // Unnamed $DATA: non-resident real size @48, valid only in the
+            // segment starting at VCN 0 (@16); resident value length @16.
+            if attr[8] != 0 {
+                if attr.len() >= 56 && u64::from_le_bytes(attr[16..24].try_into().unwrap()) == 0 {
+                    p.size = Some(u64::from_le_bytes(attr[48..56].try_into().unwrap()));
+                }
             } else if attr.len() >= 20 {
-                p.size = u32::from_le_bytes(attr[16..20].try_into().unwrap()) as u64;
+                p.size = Some(u32::from_le_bytes(attr[16..20].try_into().unwrap()) as u64);
             }
             continue;
         }
@@ -414,4 +460,110 @@ mod tests {
         again[48..50].copy_from_slice(&[0xAB, 0xCD]);
         assert!(apply_fixups(&mut again, 512).is_err());
     }
+
+    /// A fixed-up 1024-byte record (two 512-byte sectors) holding `attrs`.
+    fn record(flags: u16, base: u64, attrs: &[Vec<u8>]) -> Vec<u8> {
+        let mut r = vec![0u8; 1024];
+        r[0..4].copy_from_slice(b"FILE");
+        r[4..6].copy_from_slice(&48u16.to_le_bytes());
+        r[6..8].copy_from_slice(&3u16.to_le_bytes());
+        r[16..18].copy_from_slice(&7u16.to_le_bytes());
+        r[20..22].copy_from_slice(&56u16.to_le_bytes());
+        r[22..24].copy_from_slice(&flags.to_le_bytes());
+        r[32..40].copy_from_slice(&base.to_le_bytes());
+        let mut off = 56;
+        for a in attrs {
+            r[off..off + a.len()].copy_from_slice(a);
+            off += a.len();
+        }
+        r[off..off + 4].copy_from_slice(&ATTR_END.to_le_bytes());
+        // Update sequence: sector tails saved in the array, replaced by 0x2211.
+        r[48..50].copy_from_slice(&[0x11, 0x22]);
+        for (k, end) in [510usize, 1022].into_iter().enumerate() {
+            let tail = [r[end], r[end + 1]];
+            r[50 + 2 * k..52 + 2 * k].copy_from_slice(&tail);
+            r[end..end + 2].copy_from_slice(&[0x11, 0x22]);
+        }
+        r
+    }
+
+    fn resident(ty: u32, value: &[u8]) -> Vec<u8> {
+        let len = (24 + value.len()).next_multiple_of(8);
+        let mut a = vec![0u8; len];
+        a[0..4].copy_from_slice(&ty.to_le_bytes());
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[16..20].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        a[20..22].copy_from_slice(&24u16.to_le_bytes());
+        a[24..24 + value.len()].copy_from_slice(value);
+        a
+    }
+
+    /// Non-resident unnamed `$DATA` segment starting at `vcn`.
+    fn data(vcn: u64, size: u64) -> Vec<u8> {
+        let mut a = vec![0u8; 72];
+        a[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        a[4..8].copy_from_slice(&72u32.to_le_bytes());
+        a[8] = 1;
+        a[16..24].copy_from_slice(&vcn.to_le_bytes());
+        a[32..34].copy_from_slice(&64u16.to_le_bytes());
+        a[48..56].copy_from_slice(&size.to_le_bytes());
+        a
+    }
+
+    fn name(parent: u64, n: &str) -> Vec<u8> {
+        let units: Vec<u16> = n.encode_utf16().collect();
+        let mut v = vec![0u8; 66 + 2 * units.len()];
+        v[0..8].copy_from_slice(&parent.to_le_bytes());
+        v[64] = units.len() as u8;
+        v[65] = 1; // Win32
+        for (i, u) in units.iter().enumerate() {
+            v[66 + 2 * i..68 + 2 * i].copy_from_slice(&u.to_le_bytes());
+        }
+        resident(ATTR_FILE_NAME, &v)
+    }
+
+    fn parsed(mut r: Vec<u8>) -> Parsed {
+        parse_record(&mut r, 512).unwrap().unwrap()
+    }
+
+    #[test]
+    fn data_size_only_from_the_first_segment() {
+        let p = parsed(record(FLAG_IN_USE, 0, &[name(5, "a.pdf"), data(0, 123_456)]));
+        assert_eq!((p.size, p.has_list), (Some(123_456), false));
+        let p = parsed(record(FLAG_IN_USE, 0, &[resident(ATTR_ATTRIBUTE_LIST, &[0; 32]), name(5, "a.pdf"), data(40, 99)]));
+        assert_eq!((p.size, p.has_list), (None, true));
+        let p = parsed(record(FLAG_IN_USE, 0, &[name(5, "b.txt"), resident(ATTR_DATA, b"hello")]));
+        assert_eq!(p.size, Some(5));
+    }
+
+    #[test]
+    fn extension_records_complete_their_base() {
+        let list = || resident(ATTR_ATTRIBUTE_LIST, &[0; 32]);
+        let mut got = Vec::new();
+        let mut summary = ScanSummary::default();
+        let mut m = Merge::default();
+        let mut add = |m: &mut Merge, no: u64, r: Vec<u8>, got: &mut Vec<MftEntry>| m.add(no, parsed(r), &mut |e| got.push(e), &mut summary);
+        // A plain file: out at once.
+        add(&mut m, 40, record(FLAG_IN_USE, 0, &[name(5, "plain.txt"), data(0, 10)]), &mut got);
+        assert_eq!(got.len(), 1);
+        // A fragmented file: $DATA (first segment) in an extension record after it.
+        add(&mut m, 41, record(FLAG_IN_USE, 0, &[list(), name(5, "big.pdf")]), &mut got);
+        add(&mut m, 90, record(FLAG_IN_USE, 41, &[data(0, 7_000_000)]), &mut got);
+        add(&mut m, 91, record(FLAG_IN_USE, 41, &[data(900, 1)]), &mut got);
+        // Name and $DATA both in an extension record that comes first.
+        add(&mut m, 30, record(FLAG_IN_USE, 42, &[name(5, "many names.docx"), data(0, 4096)]), &mut got);
+        add(&mut m, 42, record(FLAG_IN_USE, 0, &[list()]), &mut got);
+        // An extension record of an unknown base, and a nameless base: dropped.
+        add(&mut m, 92, record(FLAG_IN_USE, 77, &[name(5, "orphan")]), &mut got);
+        add(&mut m, 43, record(FLAG_IN_USE, 0, &[list()]), &mut got);
+        assert_eq!(got.len(), 1);
+        m.finish(&mut |e| got.push(e), &mut summary);
+        let by = |n: &str| got.iter().find(|e| e.name == n).map(|e| (e.record, e.size));
+        assert_eq!(by("plain.txt"), Some((40, 10)));
+        assert_eq!(by("big.pdf"), Some((41, 7_000_000)));
+        assert_eq!(by("many names.docx"), Some((42, 4096)));
+        assert_eq!(got.len(), 3);
+        assert_eq!(summary.entries, 3);
+    }
+
 }

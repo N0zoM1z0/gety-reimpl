@@ -179,18 +179,21 @@ mod ntfs_check {
         Ok(report)
     }
 
-    /// Every file and folder below `root` by a directory walk (reparse
-    /// points not followed, unreadable folders skipped), against the rows
-    /// the MFT gave for the same paths.
+    /// Every folder and indexed file (a type the catalog keeps) below
+    /// `root` by a directory walk (reparse points not followed, unreadable
+    /// folders skipped), against the rows the MFT gave for the same paths.
+    /// Size differences are counted by kind (no size in the MFT; NTFS
+    /// compressed, sparse or reparse-point files, e.g. WOF-compressed).
     fn compare_walk(cat: &Catalog, root: &str, show: bool) -> Value {
         let t = Instant::now();
         let Some(root_id) = cat.find_path(root) else { return json!({"error": "the folder is not in the MFT index"}) };
-        let mut from_mft: HashMap<String, (bool, u64)> = HashMap::new();
+        let mut from_mft: HashMap<String, (bool, u64, u32)> = HashMap::new();
         for id in cat.live_ids().filter(|&i| i != root_id && cat.is_within(i, root_id)) {
-            from_mft.insert(cat.path(id).to_lowercase(), (cat.is_dir(id), cat.size(id)));
+            from_mft.insert(cat.path(id).to_lowercase(), (cat.is_dir(id), cat.size(id), cat.attrs(id).0));
         }
-        let (mut walked, mut unreadable) = (0usize, 0usize);
+        let (mut walked, mut unreadable, mut other_types) = (0usize, 0usize, 0usize);
         let (mut matched, mut missing, mut size_diff, mut kind_diff) = (0usize, 0usize, 0usize, 0usize);
+        let mut size_kinds: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
         let mut examples: Vec<String> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut stack = vec![std::path::PathBuf::from(root)];
@@ -204,8 +207,12 @@ mod ntfs_check {
                 if ft.is_symlink() {
                     continue; // junctions and symbolic links: not followed
                 }
-                walked += 1;
                 let p = e.path();
+                if !ft.is_dir() && !cat.wants_file(&e.file_name().to_string_lossy()) {
+                    other_types += 1;
+                    continue;
+                }
+                walked += 1;
                 let key = p.to_string_lossy().to_lowercase();
                 let size = if ft.is_dir() { 0 } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
                 match from_mft.get(&key) {
@@ -215,11 +222,23 @@ mod ntfs_check {
                             examples.push(format!("missing in the MFT index: {}", p.display()));
                         }
                     }
-                    Some(&(d, _)) if d != ft.is_dir() => kind_diff += 1,
-                    Some(&(false, s)) if s != size => {
+                    Some(&(d, _, _)) if d != ft.is_dir() => kind_diff += 1,
+                    Some(&(false, s, attrs)) if s != size => {
                         size_diff += 1;
+                        let kind = if s == 0 {
+                            "no size in the MFT"
+                        } else if attrs & 0x400 != 0 {
+                            "reparse point"
+                        } else if attrs & 0x800 != 0 {
+                            "NTFS compressed"
+                        } else if attrs & 0x200 != 0 {
+                            "sparse"
+                        } else {
+                            "other"
+                        };
+                        *size_kinds.entry(kind).or_default() += 1;
                         if show && examples.len() < 20 {
-                            examples.push(format!("size {s} in the MFT, {size} on disk: {}", p.display()));
+                            examples.push(format!("size {s} in the MFT, {size} on disk ({kind}, attributes {attrs:#x}): {}", p.display()));
                         }
                     }
                     Some(_) => matched += 1,
@@ -234,10 +253,12 @@ mod ntfs_check {
         let mut v = json!({
             "folder": if show { root.to_string() } else { "(hidden; --show)".into() },
             "walked": walked,
+            "other_file_types": other_types,
             "unreadable_folders": unreadable,
             "matched": matched,
             "missing_in_mft": missing,
             "size_differs": size_diff,
+            "size_differs_by_kind": size_kinds,
             "kind_differs": kind_diff,
             "only_in_mft": extra,
             "ms": (t.elapsed().as_secs_f64() * 1e3).round(),
