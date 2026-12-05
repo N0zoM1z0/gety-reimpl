@@ -1,0 +1,233 @@
+//! Method dispatch shared by the CLI socket, the REST API and MCP.
+//!
+//! A request is `{"method": "...", "params": {...}}`; a response is
+//! `{"ok": true, "result": ...}` or
+//! `{"ok": false, "error": {"kind": "...", "message": "..."}}` — the
+//! reference CLI's error shape. Nothing here counts or limits usage.
+
+use crate::engine::{Engine, Workspace};
+use crate::keys::Group;
+use crate::search::{SearchError, SearchParams};
+use gy_catalog::DocState;
+use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
+
+fn err(kind: &str, message: impl Into<String>) -> Value {
+    json!({"ok": false, "error": {"kind": kind, "message": message.into()}})
+}
+
+fn ok(v: Value) -> Value {
+    json!({"ok": true, "result": v})
+}
+
+fn s<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
+    p.get(k).and_then(Value::as_str)
+}
+
+impl From<SearchError> for Value {
+    fn from(e: SearchError) -> Value {
+        err(e.kind, e.message)
+    }
+}
+
+impl Engine {
+    /// Handle one request.
+    pub fn dispatch(&self, req: &Value) -> Value {
+        let method = s(req, "method").unwrap_or("");
+        let p = req.get("params").cloned().unwrap_or(json!({}));
+        match method {
+            "status" => ok(self.status()),
+            "search" => match serde_json::from_value::<SearchParams>(p) {
+                Ok(sp) => self.search(&sp).map(ok).unwrap_or_else(Value::from),
+                Err(e) => err("request_validation_failed", e.to_string()),
+            },
+            "doc.get" => {
+                let (Some(c), Some(d)) = (s(&p, "connector_id"), s(&p, "doc_id")) else {
+                    return err("request_validation_failed", "connector_id and doc_id are required");
+                };
+                let n = |k: &str| p.get(k).and_then(Value::as_u64).map(|v| v as usize);
+                self.get_doc(c, d, n("page_start"), n("page_end"), n("offset")).map(ok).unwrap_or_else(Value::from)
+            }
+            "doc.reindex" => {
+                let (Some(c), Some(d)) = (s(&p, "connector_id"), s(&p, "doc_id")) else {
+                    return err("request_validation_failed", "connector_id and doc_id are required");
+                };
+                match self.find_doc(c, d) {
+                    Some(id) => {
+                        self.reindex(id);
+                        ok(json!({"accepted": true}))
+                    }
+                    None => err("resource_not_found", format!("no document {d} in {c}")),
+                }
+            }
+            "connector.list" => ok(json!(self.sources().iter().map(|c| self.source_json(c)).collect::<Vec<_>>())),
+            "connector.show" => match self.sources().into_iter().find(|c| Some(c.id.as_str()) == s(&p, "id")) {
+                Some(c) => ok(self.source_json(&c)),
+                None => err("resource_not_found", "no such connector"),
+            },
+            "connector.add" => match self.add_source(s(&p, "path").unwrap_or(""), s(&p, "name")) {
+                Ok(c) => ok(json!({"id": c.id, "name": c.name, "path": c.path, "type": c.kind})),
+                Err(e) => err("invalid_connector_config", e),
+            },
+            "connector.remove" => match self.remove_source(s(&p, "id").unwrap_or("")) {
+                Ok(removed) => ok(json!({"removed": removed})),
+                Err(e) => err("internal_error", e),
+            },
+            "connector.enable" | "connector.disable" => match self.set_source_enabled(s(&p, "id").unwrap_or(""), method == "connector.enable") {
+                Ok(()) => ok(json!({"accepted": true})),
+                Err(e) => err("resource_not_found", e),
+            },
+            "connector.poll" | "connector.restart" => match self.sources().into_iter().find(|c| Some(c.id.as_str()) == s(&p, "id")) {
+                Some(c) => {
+                    self.resync_source(&c);
+                    ok(json!({"accepted": true}))
+                }
+                None => err("resource_not_found", "no such connector"),
+            },
+            "connector.rebuild" => match self.rebuild_source(s(&p, "id").unwrap_or("")) {
+                Ok(()) => ok(json!({"accepted": true})),
+                Err(e) => err("resource_not_found", e),
+            },
+            "index.pause" => {
+                self.paused.store(true, Ordering::SeqCst);
+                if let Some(sem) = &self.semantic {
+                    sem.pause(true);
+                }
+                ok(json!({"paused": true}))
+            }
+            "index.resume" => {
+                self.paused.store(false, Ordering::SeqCst);
+                if let Some(sem) = &self.semantic {
+                    sem.pause(false);
+                }
+                ok(json!({"paused": false}))
+            }
+            "index.boost" => {
+                self.boosting.store(true, Ordering::SeqCst);
+                ok(json!({"boosting": true}))
+            }
+            "config.list" => ok(json!(
+                self.settings.list().into_iter().map(|(k, v, a)| json!({"key": k, "value": v, "allowed_values": a})).collect::<Vec<_>>()
+            )),
+            "config.get" => match self.settings.get(s(&p, "key").unwrap_or("")) {
+                Some(v) => ok(json!({"key": s(&p, "key"), "value": v})),
+                None => err("resource_not_found", "unknown setting"),
+            },
+            "config.set" => {
+                let key = s(&p, "key").unwrap_or("");
+                match self.settings.set(key, s(&p, "value").unwrap_or("")) {
+                    Ok(v) => {
+                        if key.starts_with("fs_index_settings") {
+                            self.reconcile();
+                        }
+                        ok(json!({"key": key, "value": v, "effect": "live"}))
+                    }
+                    Err(e) => err("request_validation_failed", e),
+                }
+            }
+            "workspace.list" => ok(json!(self.workspaces())),
+            "workspace.add" => match serde_json::from_value::<Workspace>(p) {
+                Ok(w) => {
+                    let mut all = self.workspaces();
+                    all.retain(|x| !x.name.eq_ignore_ascii_case(&w.name));
+                    all.push(w);
+                    self.set_workspaces(all).map(|_| ok(json!({"saved": true}))).unwrap_or_else(|e| err("internal_error", e.to_string()))
+                }
+                Err(e) => err("request_validation_failed", e.to_string()),
+            },
+            "workspace.remove" => {
+                let mut all = self.workspaces();
+                let before = all.len();
+                all.retain(|x| Some(x.name.as_str()) != s(&p, "name"));
+                let n = before - all.len();
+                self.set_workspaces(all).map(|_| ok(json!({"removed": n}))).unwrap_or_else(|e| err("internal_error", e.to_string()))
+            }
+            "api.list" | "mcp.list" => {
+                let g = if method == "api.list" { Group::Api } else { Group::Mcp };
+                ok(json!({"keys": self.keys.list(g), "endpoint": self.api_endpoint()}))
+            }
+            "api.add" | "mcp.add" => {
+                let g = if method == "api.add" { Group::Api } else { Group::Mcp };
+                let name = s(&p, "name").unwrap_or("default");
+                match self.keys.add(g, name, crate::now_rfc3339()) {
+                    Ok(secret) => {
+                        let ep = self.api_endpoint();
+                        let config = json!({"mcpServers": {"gety": {"type": "http", "url": format!("{ep}/mcp"), "headers": {"Authorization": format!("Bearer {secret}")}}}});
+                        ok(json!({"name": name, "key": secret, "endpoint": ep, "mcp_servers_config": if g == Group::Mcp { config } else { Value::Null }}))
+                    }
+                    Err(e) => err("internal_error", e.to_string()),
+                }
+            }
+            "api.remove" | "mcp.remove" => {
+                let g = if method == "api.remove" { Group::Api } else { Group::Mcp };
+                match self.keys.remove(g, s(&p, "name").unwrap_or("")) {
+                    Ok(n) => ok(json!({"removed": n})),
+                    Err(e) => err("internal_error", e.to_string()),
+                }
+            }
+            "" => err("request_validation_failed", "missing method"),
+            other => err("request_validation_failed", format!("unknown method {other}")),
+        }
+    }
+
+    pub fn api_endpoint(&self) -> String {
+        let port = self.settings.get("general.api_port").and_then(|v| v.as_u64()).unwrap_or(31226);
+        format!("http://127.0.0.1:{port}/api/v1")
+    }
+
+    fn source_json(&self, c: &crate::engine::SourceConfig) -> Value {
+        let (docs, done) = match self.source_root(c) {
+            Some(r) => {
+                let cat = self.catalog.read().unwrap();
+                let ids: Vec<_> = cat.doc_ids().filter(|&d| cat.is_within(d, r)).collect();
+                let done = ids.iter().filter(|&&d| cat.state(d).has_text()).count();
+                (ids.len(), done)
+            }
+            None => (0, 0),
+        };
+        json!({"id": c.id, "name": c.name, "type": c.kind, "path": c.path, "rootPath": c.path, "enabled": c.enabled, "documents": docs, "extracted": done})
+    }
+
+    /// `gety status` shape.
+    pub fn status(&self) -> Value {
+        let cat = self.catalog.read().unwrap();
+        let mut files = 0u64;
+        let mut pending = 0u64;
+        let mut failed = 0u64;
+        for d in cat.doc_ids() {
+            match cat.state(d) {
+                DocState::Pending => pending += 1,
+                DocState::Failed => failed += 1,
+                s if s.has_text() => files += 1,
+                _ => {}
+            }
+        }
+        drop(cat);
+        let sem = self.semantic.as_ref().map(|s| s.progress()).unwrap_or_default();
+        let errors: Vec<Value> = self.errors().into_iter().map(|(k, m)| json!({"key": k, "status": "error", "message": m})).collect();
+        json!({
+            "host": {
+                "kind": "gety-reimpl",
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "base_dir": self.paths.base.display().to_string(),
+                "data_dir": self.paths.data.display().to_string(),
+                "log_dir": self.paths.logs().display().to_string(),
+                "api": self.api_endpoint(),
+            },
+            "indexing": {
+                "complete": pending == 0 && sem.pending == 0,
+                "files": files,
+                "pending_extract": pending,
+                "failed": failed,
+                "awaiting_deep": 0,
+                "semantic_done": sem.done,
+                "semantic_pending": sem.pending,
+                "paused": self.paused.load(Ordering::SeqCst),
+                "paused_until": Value::Null,
+                "boosting": self.boosting.load(Ordering::SeqCst),
+            },
+            "errors": errors,
+        })
+    }
+}
