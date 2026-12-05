@@ -119,6 +119,15 @@ pub fn extract_zip(file: &Path, dest: &Path, limits: Limits) -> Result<(), Strin
 /// Unpack an npm tarball: every entry must be under `package/`, which is
 /// stripped.
 pub fn extract_npm_tgz(file: &Path, dest: &Path, limits: Limits) -> Result<(), String> {
+    extract_tgz_under(file, dest, limits, Some("package"))
+}
+
+/// Unpack a gzip-compressed tarball as is (same limits and checks).
+pub fn extract_tgz(file: &Path, dest: &Path, limits: Limits) -> Result<(), String> {
+    extract_tgz_under(file, dest, limits, None)
+}
+
+fn extract_tgz_under(file: &Path, dest: &Path, limits: Limits, prefix: Option<&str>) -> Result<(), String> {
     let f = std::fs::File::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
     let mut tar = TarReader::new(GzDecoder::new(io::BufReader::new(f)));
     let mut budget = Budget { limits, entries: 0, bytes: 0 };
@@ -126,8 +135,10 @@ pub fn extract_npm_tgz(file: &Path, dest: &Path, limits: Limits) -> Result<(), S
         budget.entry()?;
         let rel = safe_rel(&h.path)?;
         let mut comps = rel.components();
-        if comps.next().and_then(|c| c.as_os_str().to_str()) != Some("package") {
-            return Err(format!("entry `{}` is not under package/", h.path));
+        if let Some(prefix) = prefix
+            && comps.next().and_then(|c| c.as_os_str().to_str()) != Some(prefix)
+        {
+            return Err(format!("entry `{}` is not under {prefix}/", h.path));
         }
         let inner: PathBuf = comps.collect();
         match h.kind {
@@ -139,7 +150,7 @@ pub fn extract_npm_tgz(file: &Path, dest: &Path, limits: Limits) -> Result<(), S
             }
             EntryKind::File => {
                 if inner.as_os_str().is_empty() {
-                    return Err(format!("entry `{}` is not under package/", h.path));
+                    return Err(format!("entry `{}` has no file name", h.path));
                 }
                 let mut data = tar.data(&h);
                 budget.copy(&mut data, &dest.join(&inner))?;
@@ -406,6 +417,14 @@ pub(crate) mod tests {
         assert!(check(&[("package/link", b"", b'2')], Limits::default()).contains("not a regular file"));
         assert!(check(&[("package/a", b"1", b'0'), ("package/b", b"2", b'0')], Limits { max_entries: 1, max_unpacked: 100 }).contains("entries"));
         assert!(check(&[("package/a", &[7u8; 100], b'0')], Limits { max_entries: 10, max_unpacked: 99 }).contains("unpacked"));
+
+        // Plain tarballs keep their layout ("./" prefixes are harmless).
+        std::fs::write(d.join("plain.tgz"), tgz(&[("./", b"", b'5'), ("./lib/libx.so", b"elf", b'0'), ("VERSION", b"1", b'0')])).unwrap();
+        extract_tgz(&d.join("plain.tgz"), &d.join("plain"), Limits::default()).unwrap();
+        assert_eq!(std::fs::read(d.join("plain/lib/libx.so")).unwrap(), b"elf");
+        assert_eq!(std::fs::read(d.join("plain/VERSION")).unwrap(), b"1");
+        std::fs::write(d.join("evil.tgz"), tgz(&[("../x", b"1", b'0')])).unwrap();
+        assert!(extract_tgz(&d.join("evil.tgz"), &d.join("evil"), Limits::default()).unwrap_err().contains("unsafe"));
         let _ = std::fs::remove_dir_all(d);
     }
 

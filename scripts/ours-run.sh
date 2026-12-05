@@ -41,9 +41,11 @@ GY="${ROOT_DIR}/target/release/gy"
 export GY_HOME="${ROOT_DIR}/build/ours/home"
 rm -rf "${GY_HOME}"
 mkdir -p build/ours "${GY_HOME}/data"
-if [[ -n "${MODEL_DIR}" ]]; then
-  python3 -I -c 'import json,sys; json.dump({"general": {"semantic": {"model_dir": sys.argv[1]}}}, open(sys.argv[2], "w"))' "${MODEL_DIR}" "${GY_HOME}/data/settings.json"
-elif [[ ${SEM} == 1 && -d re-cache/models/multilingual-e5-small ]]; then
+# Semantic indexing only when asked for (a fresh profile would otherwise
+# start downloading the default embedding model).
+python3 -I -c 'import json,sys; s={"enabled": sys.argv[1] == "1"}; s.update({"model_dir": sys.argv[2]} if sys.argv[2] else {}); json.dump({"general": {"semantic": s}}, open(sys.argv[3], "w"))' \
+  "${SEM}" "${MODEL_DIR}" "${GY_HOME}/data/settings.json"
+if [[ -z "${MODEL_DIR}" && ${SEM} == 1 && -d re-cache/models/multilingual-e5-small ]]; then
   # Reuse the cached default model instead of downloading it again.
   mkdir -p "${GY_HOME}/data/models/multilingual-e5-small/onnx"
   ln -sf "${ROOT_DIR}/re-cache/models/multilingual-e5-small/tokenizer.json" "${GY_HOME}/data/models/multilingual-e5-small/tokenizer.json"

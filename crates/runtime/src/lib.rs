@@ -7,6 +7,7 @@
 //! are attached with their scheduler (`gy-connect`).
 
 pub mod models;
+pub mod pdfium;
 pub mod power;
 
 use gy_host::plug::{ContentIndex, Extracted, Extractor, SemanticIndex, Snippet};
@@ -18,6 +19,38 @@ use std::sync::atomic::Ordering;
 /// Text extraction through `gy-extract`.
 struct FileExtractor {
     opts: gy_extract::Options,
+    /// Where PDFium is installed on demand (`None` when `GY_PDFIUM` names it).
+    pdfium_dir: Option<PathBuf>,
+    /// Last install attempt; also serialises concurrent attempts.
+    pdfium_tried: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl FileExtractor {
+    /// Install PDFium if it is missing (blocking; other PDF extractions wait
+    /// for the same attempt). A failed attempt is retried after ten minutes.
+    fn ensure_pdfium(&self) {
+        let Some(dir) = &self.pdfium_dir else { return };
+        let present = || pdfium::library_in(dir).is_file() || dir.join(pdfium_flat_name()).is_file();
+        if present() {
+            return;
+        }
+        let mut last = self.pdfium_tried.lock().unwrap_or_else(|e| e.into_inner());
+        if present() || last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(600)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        if let Err(e) = pdfium::install(dir) {
+            gy_host::engine::log(&format!("PDFium is not available: {e}"));
+        }
+    }
+}
+
+fn pdfium_flat_name() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "pdfium.dll",
+        "macos" => "libpdfium.dylib",
+        _ => "libpdfium.so",
+    }
 }
 
 impl Extractor for FileExtractor {
@@ -25,6 +58,9 @@ impl Extractor for FileExtractor {
         if ty == gy_catalog::FileType::Image {
             // Images have no text until OCR runs; they stay searchable by name.
             return Ok(Extracted::default());
+        }
+        if ty == gy_catalog::FileType::Pdf {
+            self.ensure_pdfium();
         }
         let ex = gy_extract::extract_file(path, &self.opts).map_err(|e| e.to_string())?;
         Ok(Extracted {
@@ -97,12 +133,16 @@ impl ContentIndex for Fts {
 
 /// Where a PDFium library may be: `GY_PDFIUM`, next to the executable, or
 /// in the profile's runtime folder.
-fn pdfium_path(paths: &Paths) -> Option<std::path::PathBuf> {
+/// (library or folder handed to gy-extract, folder to install into).
+/// `GY_PDFIUM` wins; otherwise `<data>/runtime/pdfium`, holding either the
+/// library itself or an unpacked pdfium-binaries package.
+fn pdfium_location(paths: &Paths) -> (Option<PathBuf>, Option<PathBuf>) {
     if let Some(p) = std::env::var_os("GY_PDFIUM") {
-        return Some(p.into());
+        return (Some(p.into()), None);
     }
     let dir = paths.data.join("runtime").join("pdfium");
-    dir.is_dir().then_some(dir)
+    let lib = if dir.join(pdfium_flat_name()).is_file() { dir.clone() } else { pdfium::library_in(&dir) };
+    (Some(lib), Some(dir))
 }
 
 /// A sentence encoder on `gy-infer`: runs the ONNX graph and mean-pools
@@ -192,7 +232,8 @@ fn open_semantic(paths: &Paths, identity: &str, dim: usize, loader: gy_semantic:
 
 /// The engines available in this build.
 pub fn parts(paths: &Paths) -> std::io::Result<Parts> {
-    let opts = gy_extract::Options { pdfium: pdfium_path(paths), ..Default::default() };
+    let (pdfium, pdfium_dir) = pdfium_location(paths);
+    let opts = gy_extract::Options { pdfium, ..Default::default() };
     let content: Arc<dyn ContentIndex> = Arc::new(Fts(gy_fts::Index::open(&paths.fts())?));
     let settings = gy_host::settings::Settings::open(&paths.settings());
     let semantic: Option<Arc<dyn SemanticIndex>> = if settings.bool("general.semantic.enabled") {
@@ -223,7 +264,8 @@ pub fn parts(paths: &Paths) -> std::io::Result<Parts> {
     } else {
         None
     };
-    Ok(Parts { extractor: Some(Arc::new(FileExtractor { opts })), content: Some(content), semantic })
+    let extractor = FileExtractor { opts, pdfium_dir, pdfium_tried: std::sync::Mutex::new(None) };
+    Ok(Parts { extractor: Some(Arc::new(extractor)), content: Some(content), semantic })
 }
 
 /// Open the default profile and run every front door until `gy stop`.
