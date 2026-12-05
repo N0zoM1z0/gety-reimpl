@@ -321,12 +321,18 @@ impl Store {
                             let r = &m[HEADER + i * rec..HEADER + (i + 1) * rec];
                             let key = u64::from_le_bytes(r[..8].try_into().unwrap());
                             let scale = f32::from_le_bytes(r[20..24].try_into().unwrap());
-                            if scale == 0.0 || deleted.get(&key).is_some_and(|&d| i < d) {
+                            if scale == 0.0 {
+                                // A delete marker: the same key may follow
+                                // (re-indexed), now live.
+                                last_key = u64::MAX;
                                 continue;
                             }
+                            // A document's chunks are contiguous, written by
+                            // one put: decide once per run (a hash lookup and
+                            // the filter), not per chunk.
                             if key != last_key {
                                 last_key = key;
-                                last_ok = filter(key);
+                                last_ok = deleted.get(&key).is_none_or(|&d| i >= d) && filter(key);
                             }
                             if !last_ok {
                                 continue;
@@ -523,6 +529,13 @@ mod tests {
         assert_eq!(s.counts(), (49, 145));
         assert_eq!(s.search_docs(&v(999, dim), 1, f32::MIN, &|_| true, 1)[0].0, 7);
         assert!(Store::open(&dir, 32).is_err());
+        // Re-put at once: the old chunks, the delete marker and the new
+        // chunks of one key lie next to each other.
+        s.put(60, &[Chunk { index: 0, start: 0, end: 1, vector: v(600, dim) }]).unwrap();
+        s.put(60, &[Chunk { index: 0, start: 0, end: 2, vector: v(601, dim) }]).unwrap();
+        let hit = &s.search(&v(601, dim), 1, &|_| true, 1)[0];
+        assert_eq!((hit.key, hit.end), (60, 2));
+        assert!(s.search(&v(600, dim), 50, &|_| true, 1).iter().all(|h| h.key != 60 || h.end == 2));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
