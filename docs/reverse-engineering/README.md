@@ -16,7 +16,7 @@ nothing may appear on the user's screen.
 | [`oracle/`](../../oracle) (`gy-oracle`) | Runs the reference host on a private, invisible desktop over an isolated profile and drives it through its own CLI |
 | [`scripts/oracle-run.sh`](../../scripts/oracle-run.sh) + [`tools/oracle/`](../../tools/oracle) | Generates the synthetic corpus, indexes it with the reference and records every query of `queries.txt` with and without semantic search (`build/oracle/ref.jsonl`) |
 | [`tools/oracle/decompose.py`](../../tools/oracle/decompose.py) | Recovers the title, content and semantic rankings from recorded fused scores |
-| [`tools/oracle/compare_title.py`](../../tools/oracle/compare_title.py) | Tie-aware comparison of our title ranking (`gy batch-title`) with the reference's |
+| [`tools/oracle/compare_title.py`](../../tools/oracle/compare_title.py) | Tie-aware comparison of our title ranking (`gy dev batch-title`) with the reference's |
 | [`tools/oracle/probe_filter.py`](../../tools/oracle/probe_filter.py) + [`indexed_titles.py`](../../tools/oracle/indexed_titles.py) | Probe corpus for the built-in file filters; lists what a profile indexed (no searches spent) |
 
 ### Running the reference invisibly

@@ -165,12 +165,19 @@ impl Engine {
                     Err(e) => err("internal_error", e.to_string()),
                 }
             }
+            "host.shutdown" => {
+                self.stopping.store(true, Ordering::SeqCst);
+                ok(json!({"stopping": true}))
+            }
             "" => err("request_validation_failed", "missing method"),
             other => err("request_validation_failed", format!("unknown method {other}")),
         }
     }
 
     pub fn api_endpoint(&self) -> String {
+        if let Some(u) = self.api_url.lock().unwrap().clone() {
+            return u;
+        }
         let port = self.settings.get("general.api_port").and_then(|v| v.as_u64()).unwrap_or(31226);
         format!("http://127.0.0.1:{port}/api/v1")
     }

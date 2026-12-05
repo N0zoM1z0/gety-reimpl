@@ -1,105 +1,344 @@
-//! `gy` — developer tool for gety-reimpl components.
+//! `gy` — the gety-reimpl command line.
+//!
+//! The command tree follows the reference's `gety` client (same commands,
+//! options and `--json` output), talking to a running host over its CLI
+//! socket. Additions: `serve` runs a headless host, `stop` stops it,
+//! `mcp-proxy` bridges stdio MCP clients to the host's HTTP MCP endpoint,
+//! `dev` holds developer commands that work on files directly.
 //!
 //! ```text
-//! gy index <folder>... -o <catalog.gycat>       walk folders into a catalog snapshot
-//! gy title <catalog> <query> [-n N]             title search, human-readable
-//! gy batch-title <catalog> <queries.txt> [-n N] title search, one JSON line per query
-//! gy stats <catalog>                            row counts and memory
+//! gy search <query> [-n N] [--offset N] [--no-semantic-search] [-c NAME]... [-e EXT]...
+//!           [--match-scope title,content,semantic] [--sort-by default|update_time]
+//!           [--sort-order ascending|descending] [--update-time-from ISO] [--update-time-to ISO]
+//!           [--folder PATH]... [-w WORKSPACE]
+//! gy doc <connector_id> <doc_id> [--page-start N] [--page-end N]   |  gy doc reindex <connector_id> <doc_id>
+//! gy connector list|show <id>|add <path> [--name N]|remove|enable|disable|poll|restart|rebuild <id>
+//! gy status | gy index pause|resume|boost
+//! gy api|mcp list|add <name>|remove <name>
+//! gy config list|get <key>|set <key> <value>
+//! gy workspace list|add <name> [-c NAME]... [--folder PATH]... [-e EXT]...|remove <name>
+//! gy serve [--api-port N] [--lan] | gy stop | gy mcp-proxy [--url URL] [--key KEY]
+//! global: --json, --host npipe://name|unix:///path (env GY_HOST)
 //! ```
 
-use gy_catalog::{Catalog, Filter, FilterSettings};
-use gy_search::{Scope, title};
-use serde_json::json;
-use std::io::Write;
-use std::path::PathBuf;
-use std::time::Instant;
+mod dev;
+mod proxy;
+mod wire;
+
+use gy_host::Paths;
+use serde_json::{Value, json};
+
+struct Args {
+    pos: Vec<String>,
+    opts: Vec<(String, String)>,
+    flags: Vec<String>,
+}
+
+const VALUE_OPTS: &[&str] = &[
+    "-n", "--limit", "--offset", "-c", "--connector", "-e", "--ext", "--match-scope", "--sort-by", "--sort-order",
+    "--update-time-from", "--update-time-to", "--folder", "-w", "--workspace", "--page-start", "--page-end", "--name",
+    "--host", "--api-port", "--url", "--key", "-o", "--kind",
+];
+
+impl Args {
+    fn parse(raw: &[String]) -> Args {
+        let mut a = Args { pos: Vec::new(), opts: Vec::new(), flags: Vec::new() };
+        let mut i = 0;
+        while i < raw.len() {
+            let x = &raw[i];
+            if let Some((k, v)) = x.split_once('=').filter(|(k, _)| k.starts_with("--")) {
+                a.opts.push((k.to_string(), v.to_string()));
+            } else if VALUE_OPTS.contains(&x.as_str()) && i + 1 < raw.len() {
+                a.opts.push((x.clone(), raw[i + 1].clone()));
+                i += 1;
+            } else if x.starts_with('-') && x.len() > 1 && x.parse::<f64>().is_err() {
+                a.flags.push(x.clone());
+            } else {
+                a.pos.push(x.clone());
+            }
+            i += 1;
+        }
+        a
+    }
+
+    fn opt(&self, names: &[&str]) -> Option<String> {
+        self.opts.iter().rev().find(|(k, _)| names.contains(&k.as_str())).map(|(_, v)| v.clone())
+    }
+
+    fn all(&self, names: &[&str]) -> Vec<String> {
+        self.opts.iter().filter(|(k, _)| names.contains(&k.as_str())).flat_map(|(_, v)| v.split(',').map(|s| s.trim().to_string())).collect()
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.flags.iter().any(|f| f == name)
+    }
+
+    fn num(&self, names: &[&str]) -> Option<u64> {
+        self.opt(names).and_then(|v| v.parse().ok())
+    }
+}
 
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("gy: {e}");
-        std::process::exit(1);
-    }
-}
-
-fn threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
-}
-
-fn arg_value(args: &[String], flag: &str) -> Option<String> {
-    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
-}
-
-fn positional(args: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut skip = false;
-    for a in args {
-        if skip {
-            skip = false;
-        } else if a == "-o" || a == "-n" {
-            skip = true;
-        } else if !a.starts_with("--") {
-            out.push(a.clone());
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let code = match run(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("gy: {e}");
+            1
         }
-    }
-    out
-}
-
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(cmd) = args.first().cloned() else {
-        return Err("usage: gy index|title|batch-title|stats …".into());
     };
-    let rest = &args[1..];
-    let limit: usize = arg_value(rest, "-n").map(|v| v.parse()).transpose()?.unwrap_or(50);
-    match cmd.as_str() {
-        "index" => {
-            let out = PathBuf::from(arg_value(rest, "-o").ok_or("index needs -o <catalog>")?);
-            let mut cat = Catalog::new();
-            let filter = Filter::new(FilterSettings::default());
-            for folder in positional(rest) {
-                let t = Instant::now();
-                let (_, stats) = gy_fs::scan(&mut cat, std::path::Path::new(&folder), &filter)?;
-                eprintln!("{folder}: {stats:?} in {:.1?}", t.elapsed());
-            }
-            cat.shrink_to_fit();
-            cat.save(&out)?;
-            eprintln!("{} rows, {} KiB in memory", cat.len(), cat.memory_bytes() / 1024);
-        }
-        "title" => {
-            let pos = positional(rest);
-            let [catalog, query] = &pos[..] else { return Err("usage: gy title <catalog> <query>".into()) };
-            let cat = Catalog::load(std::path::Path::new(catalog))?;
-            let t = Instant::now();
-            let hits = title::search(&cat, query, &Scope::all(), threads());
-            let elapsed = t.elapsed();
-            for h in hits.iter().take(limit) {
-                println!("{:>7}  {}", h.score, cat.path(h.id));
-            }
-            eprintln!("{} matches in {elapsed:.2?}", hits.len());
-        }
-        "batch-title" => {
-            let pos = positional(rest);
-            let [catalog, queries] = &pos[..] else { return Err("usage: gy batch-title <catalog> <queries>".into()) };
-            let cat = Catalog::load(std::path::Path::new(catalog))?;
-            let text = std::fs::read_to_string(queries)?;
-            let mut out = std::io::stdout().lock();
-            for q in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-                let hits = title::search(&cat, q, &Scope::all(), threads());
-                let results: Vec<_> = hits
-                    .iter()
-                    .take(limit)
-                    .map(|h| json!({"title": cat.name(h.id), "path": cat.path(h.id), "score": h.score}))
-                    .collect();
-                writeln!(out, "{}", json!({"query": q, "total": hits.len(), "results": results}))?;
-            }
-        }
-        "stats" => {
-            let pos = positional(rest);
-            let cat = Catalog::load(std::path::Path::new(pos.first().ok_or("usage: gy stats <catalog>")?))?;
-            let docs = cat.doc_ids().count();
-            println!("rows {}  documents {}  memory {} KiB", cat.len(), docs, cat.memory_bytes() / 1024);
-        }
-        other => return Err(format!("unknown command {other}").into()),
-    }
-    Ok(())
+    std::process::exit(code);
 }
+
+/// Endpoint of the host to talk to.
+fn endpoint(a: &Args) -> String {
+    if let Some(h) = a.opt(&["--host"]).or_else(|| std::env::var("GY_HOST").ok()) {
+        return h;
+    }
+    let paths = Paths::default_location();
+    std::fs::read(paths.host_record())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["endpoint"].as_str().map(str::to_string))
+        .unwrap_or_else(|| paths.endpoint())
+}
+
+fn call(a: &Args, method: &str, params: Value) -> Result<Value, Box<dyn std::error::Error>> {
+    let ep = endpoint(a);
+    gy_host::ipc::call(&ep, &json!({"method": method, "params": params}))
+        .map_err(|e| format!("cannot reach the gety-reimpl host at {ep} ({e}); start it with `gy serve` or the desktop app").into())
+}
+
+/// Print a response; returns the exit code (0, or 1 on an error response).
+fn print(a: &Args, resp: &Value, human: impl Fn(&Value)) -> i32 {
+    if resp["ok"] != Value::Bool(true) {
+        if a.flag("--json") {
+            println!("{}", serde_json::to_string_pretty(resp).unwrap_or_default());
+        } else {
+            eprintln!("error ({}): {}", resp["error"]["kind"].as_str().unwrap_or("?"), resp["error"]["message"].as_str().unwrap_or(""));
+        }
+        return 1;
+    }
+    if a.flag("--json") {
+        println!("{}", serde_json::to_string_pretty(&resp["result"]).unwrap_or_default());
+    } else {
+        human(&resp["result"]);
+    }
+    0
+}
+
+fn run(raw: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
+    // Global options may come before the command: move them after it.
+    let mut globals = Vec::new();
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--json" if rest.is_empty() => globals.push(raw[i].clone()),
+            "--host" if rest.is_empty() && i + 1 < raw.len() => {
+                globals.push(raw[i].clone());
+                globals.push(raw[i + 1].clone());
+                i += 1;
+            }
+            _ => rest.push(raw[i].clone()),
+        }
+        i += 1;
+    }
+    let mut raw = rest;
+    if !raw.is_empty() {
+        raw.splice(1..1, globals);
+    }
+    let raw = &raw[..];
+    let Some(cmd) = raw.first().map(String::as_str) else {
+        println!("{}", USAGE);
+        return Ok(2);
+    };
+    if cmd == "dev" {
+        dev::run(&raw[1..])?;
+        return Ok(0);
+    }
+    let a = Args::parse(&raw[1..]);
+    let sub = a.pos.first().map(String::as_str).unwrap_or("");
+    let arg = |i: usize| a.pos.get(i).cloned().unwrap_or_default();
+    let code = match cmd {
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            0
+        }
+        "-V" | "--version" => {
+            println!("gy {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        "search" => {
+            let params = json!({
+                "query": a.pos.join(" "),
+                "limit": a.num(&["-n", "--limit"]).unwrap_or(10),
+                "offset": a.num(&["--offset"]).unwrap_or(0),
+                "semantic": !a.flag("--no-semantic-search"),
+                "connectors": a.all(&["-c", "--connector"]),
+                "extensions": a.all(&["-e", "--ext"]),
+                "match_scope": a.all(&["--match-scope"]),
+                "sort_by": a.opt(&["--sort-by"]),
+                "sort_order": a.opt(&["--sort-order"]),
+                "update_time_from": a.opt(&["--update-time-from"]),
+                "update_time_to": a.opt(&["--update-time-to"]),
+                "folders": a.all(&["--folder"]),
+                "workspace": a.opt(&["-w", "--workspace"]),
+            });
+            let r = call(&a, "search", params)?;
+            print(&a, &r, |res| {
+                println!("{} results", res["total_count"]);
+                for x in res["results"].as_array().into_iter().flatten() {
+                    println!("\n{}  ({:.3})", x["title"]["text"].as_str().unwrap_or(""), x["match_score"].as_f64().unwrap_or(0.0));
+                    println!("  {}", x["meta_info"]["doc_link"]["data"].as_str().unwrap_or(""));
+                    for s in x["snippets"].as_array().into_iter().flatten() {
+                        println!("  … {}", s["highlighted_text"]["text"].as_str().unwrap_or("").replace('\n', " "));
+                    }
+                }
+            })
+        }
+        "doc" if sub == "reindex" => {
+            let r = call(&a, "doc.reindex", json!({"connector_id": arg(1), "doc_id": arg(2)}))?;
+            print(&a, &r, |_| println!("accepted"))
+        }
+        "doc" => {
+            let r = call(&a, "doc.get", json!({"connector_id": arg(0), "doc_id": arg(1), "page_start": a.num(&["--page-start"]), "page_end": a.num(&["--page-end"])}))?;
+            print(&a, &r, |d| {
+                println!("{}\n{}\n", d["title"].as_str().unwrap_or(""), d["path"].as_str().unwrap_or(""));
+                println!("{}", d["content"].as_str().unwrap_or(""));
+            })
+        }
+        "connector" => {
+            let (method, params) = match sub {
+                "list" => ("connector.list", json!({})),
+                "show" => ("connector.show", json!({"id": arg(1)})),
+                "add" => ("connector.add", json!({"path": arg(1), "name": a.opt(&["--name"])})),
+                "remove" | "enable" | "disable" | "poll" | "restart" | "rebuild" => (match sub {
+                    "remove" => "connector.remove",
+                    "enable" => "connector.enable",
+                    "disable" => "connector.disable",
+                    "poll" => "connector.poll",
+                    "restart" => "connector.restart",
+                    _ => "connector.rebuild",
+                }, json!({"id": arg(1)})),
+                _ => return Err("usage: gy connector list|show|add|remove|enable|disable|poll|restart|rebuild".into()),
+            };
+            let r = call(&a, method, params)?;
+            print(&a, &r, |v| match v.as_array() {
+                Some(list) => {
+                    for c in list {
+                        println!("{:<12} {:<20} {:>7} docs  {}", c["id"].as_str().unwrap_or(""), c["name"].as_str().unwrap_or(""), c["documents"], c["path"].as_str().unwrap_or(""));
+                    }
+                }
+                None => println!("{}", serde_json::to_string_pretty(v).unwrap_or_default()),
+            })
+        }
+        "status" => {
+            let r = call(&a, "status", json!({}))?;
+            print(&a, &r, |s| {
+                let i = &s["indexing"];
+                println!("host     {} {} (pid {})", s["host"]["kind"].as_str().unwrap_or(""), s["host"]["version"].as_str().unwrap_or(""), s["host"]["pid"]);
+                println!("data     {}", s["host"]["data_dir"].as_str().unwrap_or(""));
+                println!("api      {}", s["host"]["api"].as_str().unwrap_or(""));
+                println!("indexed  {} documents, {} pending, {} failed", i["files"], i["pending_extract"], i["failed"]);
+                println!("semantic {} done, {} pending{}", i["semantic_done"], i["semantic_pending"], if i["paused"] == true { " (paused)" } else { "" });
+                for e in s["errors"].as_array().into_iter().flatten() {
+                    println!("error    {}: {}", e["key"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or(""));
+                }
+            })
+        }
+        "index" => {
+            let method = match sub {
+                "pause" => "index.pause",
+                "resume" => "index.resume",
+                "boost" => "index.boost",
+                _ => return Err("usage: gy index pause|resume|boost".into()),
+            };
+            let r = call(&a, method, json!({}))?;
+            print(&a, &r, |v| println!("{v}"))
+        }
+        "api" | "mcp" => {
+            let method = format!("{cmd}.{}", if sub.is_empty() { "list" } else { sub });
+            let r = call(&a, &method, json!({"name": arg(1)}))?;
+            print(&a, &r, |v| {
+                if let Some(k) = v["key"].as_str() {
+                    println!("key (shown once): {k}\nendpoint: {}", v["endpoint"].as_str().unwrap_or(""));
+                    if !v["mcp_servers_config"].is_null() {
+                        println!("{}", serde_json::to_string_pretty(&v["mcp_servers_config"]).unwrap_or_default());
+                    }
+                } else if let Some(keys) = v["keys"].as_array() {
+                    println!("endpoint: {}", v["endpoint"].as_str().unwrap_or(""));
+                    for k in keys {
+                        println!("{:<20} {}…  created {}", k["name"].as_str().unwrap_or(""), k["hint"].as_str().unwrap_or(""), k["created_at"].as_str().unwrap_or(""));
+                    }
+                } else {
+                    println!("{v}");
+                }
+            })
+        }
+        "config" => {
+            let (method, params) = match sub {
+                "list" | "" => ("config.list", json!({})),
+                "get" => ("config.get", json!({"key": arg(1)})),
+                "set" => ("config.set", json!({"key": arg(1), "value": arg(2)})),
+                _ => return Err("usage: gy config list|get <key>|set <key> <value>".into()),
+            };
+            let r = call(&a, method, params)?;
+            print(&a, &r, |v| match v.as_array() {
+                Some(list) => {
+                    for e in list {
+                        println!("{} = {}", e["key"].as_str().unwrap_or(""), e["value"]);
+                    }
+                }
+                None => println!("{} = {}", v["key"].as_str().unwrap_or(""), v["value"]),
+            })
+        }
+        "workspace" => {
+            let (method, params) = match sub {
+                "list" | "" => ("workspace.list", json!({})),
+                "add" => ("workspace.add", json!({
+                    "id": arg(1).to_lowercase().replace(' ', "-"), "name": arg(1),
+                    "connectors": a.all(&["-c", "--connector"]), "folders": a.all(&["--folder"]), "file_extensions": a.all(&["-e", "--ext"]),
+                    "updated_from": a.opt(&["--update-time-from"]), "updated_to": a.opt(&["--update-time-to"])})),
+                "remove" => ("workspace.remove", json!({"name": arg(1)})),
+                _ => return Err("usage: gy workspace list|add|remove".into()),
+            };
+            let r = call(&a, method, params)?;
+            print(&a, &r, |v| match v.as_array() {
+                Some(list) => {
+                    for w in list {
+                        println!("{:<20} sources {} folders {} extensions {}", w["name"].as_str().unwrap_or(""), w["connectors"], w["folders"], w["file_extensions"]);
+                    }
+                }
+                None => println!("{v}"),
+            })
+        }
+        "serve" => wire::serve(a.num(&["--api-port"]).map(|p| p as u16), a.flag("--lan"))?,
+        "stop" => {
+            let r = call(&a, "host.shutdown", json!({}))?;
+            print(&a, &r, |_| println!("stopping"))
+        }
+        "mcp-proxy" => proxy::run(a.opt(&["--url"]), a.opt(&["--key"]).or_else(|| std::env::var("GY_MCP_KEY").ok()))?,
+        other => return Err(format!("unknown command `{other}` (see `gy --help`)").into()),
+    };
+    Ok(code)
+}
+
+const USAGE: &str = "gy — gety-reimpl command line
+
+Usage: gy [--json] [--host URL] <command>
+
+Commands:
+  search     Search documents across sources
+  doc        Fetch a document (or `doc reindex`)
+  connector  Manage sources: list, show, add, remove, enable, disable, poll, restart, rebuild
+  status     Show the running host and its indexing progress
+  index      Pause, resume or speed up background indexing
+  api        Manage REST API keys
+  mcp        Manage MCP keys
+  config     Read and change settings
+  workspace  Manage saved searches
+  serve      Run the host without the desktop app
+  stop       Stop the running host
+  mcp-proxy  Bridge a stdio MCP client to the host
+  dev        Developer commands (index, title, batch-title, stats)";

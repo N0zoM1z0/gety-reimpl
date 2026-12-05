@@ -4,7 +4,7 @@ Usage:
     python3 -I tools/oracle/compare_title.py build/oracle/ref-paths.jsonl build/ours/title.jsonl
 
 Reference title rankings come from tools/oracle/decompose.py (lexical runs
-only). Ours come from `gy batch-title` (title, path, score per hit). Two
+only). Ours come from `gy dev batch-title` (title, path, score per hit). Two
 rankings agree when they contain the same documents and every reference
 position holds a document whose score equals the score of the document we
 put at that position — the reference breaks title-score ties

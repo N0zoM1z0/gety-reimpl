@@ -84,6 +84,8 @@ pub struct Engine {
     pub generation: AtomicU64,
     saved_generation: AtomicU64,
     errors: Mutex<Vec<(String, String)>>,
+    /// Address the REST/MCP server actually listens on.
+    pub api_url: Mutex<Option<String>>,
     watchers: Mutex<Vec<gy_fs::watch::Watcher>>,
 }
 
@@ -117,6 +119,7 @@ impl Engine {
             generation: AtomicU64::new(1),
             saved_generation: AtomicU64::new(1),
             errors: Mutex::new(Vec::new()),
+            api_url: Mutex::new(None),
             watchers: Mutex::new(Vec::new()),
         });
         e.reconcile();
@@ -530,6 +533,9 @@ impl Engine {
 
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        if let Some(sem) = &self.semantic {
+            sem.pause(true);
+        }
         self.wake.notify_all();
         self.watchers.lock().unwrap().clear();
         self.save();
