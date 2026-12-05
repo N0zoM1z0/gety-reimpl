@@ -200,7 +200,6 @@ dependencies = [
  "gy-catalog",
  "gy-core",
  "gy-host",
- "gy-integrate",
  "gy-runtime",
  "serde_json",
  "windows",
@@ -223,7 +222,6 @@ dependencies = [
  "gy-core",
  "gy-fs",
  "gy-host",
- "gy-integrate",
  "gy-runtime",
  "gy-search",
  "serde_json",
@@ -310,13 +308,6 @@ name = "gy-infer"
 version = "0.1.0"
 dependencies = [
  "memmap2",
-]
-
-[[package]]
-name = "gy-integrate"
-version = "0.1.0"
-dependencies = [
- "serde_json",
 ]
 
 [[package]]

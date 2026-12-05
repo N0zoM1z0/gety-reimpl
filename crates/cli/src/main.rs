@@ -280,7 +280,6 @@ fn run(raw: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
             let r = call(&a, method, params)?;
             print(&a, &r, |v| println!("{v}"))
         }
-        "mcp" if matches!(sub, "connect" | "disconnect" | "clients") => mcp_clients(&a, sub, &arg(1))?,
         "api" | "mcp" => {
             let method = format!("{cmd}.{}", if sub.is_empty() { "list" } else { sub });
             let r = call(&a, &method, json!({"name": arg(1)}))?;
@@ -384,68 +383,6 @@ fn run(raw: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
     Ok(code)
 }
 
-/// `gy mcp clients|connect <client>|disconnect <client>`: register the
-/// MCP server with AI applications (`gy-integrate`).
-fn mcp_clients(a: &Args, sub: &str, name: &str) -> Result<i32, Box<dyn std::error::Error>> {
-    use gy_integrate::{Client, Dirs, Outcome};
-    let dirs = Dirs::from_env();
-    if sub == "clients" {
-        let list: Vec<Value> = Client::ALL
-            .iter()
-            .map(|&c| json!({"id": c.id(), "name": c.label(), "status": gy_integrate::status(c, &dirs).describe(), "config": c.config_path(&dirs)}))
-            .collect();
-        return Ok(print(a, &json!({"ok": true, "result": list}), |v| {
-            for c in v.as_array().into_iter().flatten() {
-                println!("{:<14} {:<20} {}", c["id"].as_str().unwrap_or(""), c["name"].as_str().unwrap_or(""), c["status"].as_str().unwrap_or(""));
-            }
-        }));
-    }
-    let ids: Vec<&str> = Client::ALL.iter().map(|c| c.id()).collect();
-    let client = Client::from_id(name).ok_or_else(|| format!("usage: gy mcp {sub} <client> ({})", ids.join(", ")))?;
-    if sub == "disconnect" {
-        let removed = gy_integrate::disconnect(client, &dirs)?;
-        if removed {
-            // The client's own key goes with it (when the host is running).
-            let _ = call(a, "mcp.remove", json!({"name": client.id()}));
-        }
-        return Ok(print(a, &json!({"ok": true, "result": {"client": client.id(), "removed": removed}}), |v| {
-            println!("{}: {}", client.label(), if v["removed"] == true { "disconnected" } else { "was not connected" })
-        }));
-    }
-    if gy_integrate::status(client, &dirs) == gy_integrate::Status::AppMissing {
-        let at = client.config_path(&dirs).and_then(|p| p.parent().map(|d| d.display().to_string())).unwrap_or_default();
-        return Err(format!("{} is not installed ({at} does not exist)", client.label()).into());
-    }
-    // A key of its own for the client (replacing an older one), written
-    // into its configuration.
-    let (key, endpoint) = match a.opt(&["--key"]) {
-        Some(k) => (k, call(a, "status", json!({}))?["result"]["host"]["api"].as_str().unwrap_or_default().to_string()),
-        None => {
-            let _ = call(a, "mcp.remove", json!({"name": client.id()}));
-            let r = call(a, "mcp.add", json!({"name": client.id()}))?;
-            if r["ok"] != Value::Bool(true) {
-                return Ok(print(a, &r, |_| {}));
-            }
-            (r["result"]["key"].as_str().unwrap_or_default().to_string(), r["result"]["endpoint"].as_str().unwrap_or_default().to_string())
-        }
-    };
-    let server = gy_integrate::Server {
-        gy_exe: std::env::current_exe()?,
-        mcp_url: gy_integrate::mcp_url(&endpoint),
-        key,
-        gy_home: std::env::var("GY_HOME").ok(),
-    };
-    let outcome = gy_integrate::connect(client, &dirs, &server)?;
-    let result = match &outcome {
-        Outcome::Written(p) => json!({"client": client.id(), "config": p}),
-        Outcome::OpenLink(l) => json!({"client": client.id(), "link": l}),
-    };
-    Ok(print(a, &json!({"ok": true, "result": result}), |_| match &outcome {
-        Outcome::Written(p) => println!("{} connected ({}); restart it to load the server", client.label(), p.display()),
-        Outcome::OpenLink(l) => println!("open this link to add the server to {}:\n{l}", client.label()),
-    }))
-}
-
 const USAGE: &str = "gy — gety-reimpl command line
 
 Usage: gy [--json] [--host URL] <command>
@@ -458,8 +395,7 @@ Commands:
   status     Show the running host and its indexing progress
   index      Pause, resume or speed up background indexing
   api        Manage REST API keys
-  mcp        Manage MCP keys; `mcp clients`, `mcp connect <client>`, `mcp disconnect <client>`
-             register the MCP server with AI apps (Claude Desktop, Codex, Cursor, VS Code, …)
+  mcp        Manage MCP keys
   config     Read and change settings
   workspace  Manage saved searches
   serve      Run the host without the desktop app

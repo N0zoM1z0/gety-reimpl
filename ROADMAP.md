@@ -61,7 +61,7 @@ tool. Feature-level status lives in
 
 - [x] Native search window (Direct2D/DirectWrite), hotkey, tray, single instance, results with snippets (`gy-app`, binary `gety-reimpl`).
 - [ ] Previews: text/Markdown with highlights ✔, images (WIC) ✔, system preview handlers ✔ (`F3`, out of process), WebView2 PDF viewer on demand.
-- [x] Settings ✔ (sources, switches, hotkey, language, data sharing, keys), scope wizard ✔ (first launch and tray), MCP client integration writer ✔ (10 apps, shared with `gy mcp connect`), data directory move ✔ (`gy data move`), offline packages ✔ (`gy assets export/import`).
+- [x] Settings ✔ (sources, switches, hotkey, language, data sharing, keys), scope wizard ✔ (first launch and tray), data directory move ✔ (`gy data move`), offline packages ✔ (`gy assets export/import`).
 - [x] Drag out (shell data object), English and Simplified Chinese UI (`general.language`).
 
 **Gate:** offscreen render check ✔ (`--screenshot`, `scripts/app-check.sh`); hotkey → visible window < 30 ms — 18–35 ms to a painted window on the self-test's private desktop at 175 % (software Direct2D, warm), 65–110 ms for the first show; idle memory target met ✔ — 14–15 MB private bytes hidden and idle before the first use, 16–18 MB a few seconds after hiding once the wizard, image previews, drag out, a system preview handler and two language switches were used, < 50 MB right after use (`tests/hidden_selftest.rs`).
@@ -72,6 +72,15 @@ tool. Feature-level status lives in
 - [x] OCR on the shared inference layer (open PP-OCRv5 models, cross-platform, `gy-ocr`): images and scanned PDF pages in the deep pass; a 1080p screenshot takes ~1.2–1.8 s on one background thread.
 - [x] HWP 5 and HWPX, legacy Office, ODF, EPUB, RTF.
 - [x] Cross-platform host: inotify/polling watchers, Unix sockets, the web UI; the desktop shell is Windows-only for now.
+
+## Out of scope
+
+- **MCP client integrations** (the reference's *Connect AI apps*: writing
+  our server into Claude Desktop, Cursor, VS Code and other apps'
+  configuration files). Not implemented by decision; the earlier
+  `gy-integrate` writer was removed. Users add the MCP address and key
+  themselves (`gy mcp add`). The reference's behaviour stays documented
+  in `03-interfaces.md`.
 
 ## Open work
 
@@ -97,11 +106,8 @@ gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
 - **NTFS volume sources live**: the MFT/USN path is unit-tested on an
   `mkntfs` image but has not run on a real volume (needs elevation or the
   `gy-service` broker).
-- **MCP client integrations**: Grok Build, Cherry Studio, WorkBuddy, Kimi
-  Code, DeepSeek Harness, OpenClaw and Hermes Agent (the reference supports
-  them; locations and hints in `03-interfaces.md`, exact entry formats
-  unconfirmed). MCP compatibility has not been checked with the
-  reference's own `mcp-proxy.exe` against our server.
+- **MCP compatibility** has not been checked with the reference's own
+  `mcp-proxy.exe` against our server.
 - **Semantic parity** stops at float noise (document sets Jaccard 0.94);
   nothing further is expected without bit-matching ONNX Runtime.
 - **Previews**: a PDF viewer (the reference uses WebView2), multi-file

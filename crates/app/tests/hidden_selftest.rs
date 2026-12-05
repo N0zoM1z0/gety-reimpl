@@ -4,7 +4,7 @@
 //! nothing it shows can appear on screen or take the focus) inside a job
 //! object that kills it when the test ends for any reason. It gets its own
 //! temporary profile (`GY_HOME`) and temporary `APPDATA` / `USERPROFILE`
-//! folders, so the MCP client files it edits are test files. The self-test
+//! folders, so nothing it writes lands in the user's profile. The self-test
 //! registers no hotkey and no tray icon and records file and clipboard
 //! effects instead of performing them; its report is printed here.
 //!
@@ -191,9 +191,8 @@ fn selftest_on_a_private_desktop() {
     let _ = std::fs::remove_dir_all(&root);
     let (home, appdata, profile) = (root.join("home"), root.join("appdata"), root.join("userprofile"));
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(profile.join(".cursor")).unwrap(); // Cursor "installed"
-    std::fs::create_dir_all(appdata.join("Code").join("User")).unwrap(); // VS Code "installed", with a user's own entry
-    std::fs::write(appdata.join("Code").join("User").join("mcp.json"), "{\n  // mine\n  \"servers\": {\"gety\": {\"type\": \"http\", \"url\": \"http://example.invalid/mcp\"}}\n}\n").unwrap();
+    std::fs::create_dir_all(&appdata).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
     let report = root.join("report.txt");
     let report_s = report.display().to_string();
     let mut args = vec!["--selftest", report_s.as_str()];

@@ -7,9 +7,9 @@
 //! loss, and records file opens, Explorer and clipboard effects instead of
 //! performing them. The profile is `GY_HOME`; a small corpus is written
 //! into it (text, a PNG made here, a file type without a preview handler).
-//! MCP client files are read from `APPDATA` / `USERPROFILE`, which the
-//! launcher points at temporary folders. The scope wizard gets temporary
-//! folders as its candidates (never the user's real known folders), drags
+//! The launcher points `APPDATA` / `USERPROFILE` at temporary folders. The
+//! scope wizard gets temporary folders as its candidates (never the user's
+//! real known folders), drags
 //! are checked on their data object (no drag loop starts), and the UI runs
 //! in English except for the language checks.
 
@@ -21,7 +21,6 @@ use crate::searchwin::{self, KEY_CTRL, KEY_SHIFT, WM_SW_KEY};
 use crate::settingswin as st;
 use crate::util::{self, WStr, post, pump_for, pump_until};
 use crate::{actions, imaging, syspreview, tray, wizard};
-use gy_integrate as integrations;
 use gy_host::Paths;
 use gy_host::keys::Group;
 use std::fmt::Write as _;
@@ -887,46 +886,6 @@ fn settings(engine: &Arc<gy_host::Engine>, r: &mut Report, capture_to: Option<St
     pump_until(WAIT, || st::data().is_some_and(|d| d.keys.iter().any(|k| k.1 == "selftest")));
     r.check("settings: key listed", st::data().is_some_and(|d| d.keys.iter().any(|k| k.1 == "selftest")), "not listed");
 
-    // Connect AI apps: Cursor (HTTP entry), VS Code (a user's entry is kept), Claude (not installed here).
-    let dirs = integrations::Dirs::from_env();
-    let cursor = integrations::Client::Cursor.config_path(&dirs);
-    let d = st::data().unwrap_or_default();
-    let state_of = |c: integrations::Client| integrations::Client::ALL.iter().position(|x| *x == c).and_then(|i| d.clients.get(i));
-    r.check(
-        "settings: client states",
-        d.clients.len() == integrations::Client::ALL.len()
-            && state_of(integrations::Client::ClaudeDesktop) == Some(&integrations::Status::AppMissing)
-            && state_of(integrations::Client::VsCode) == Some(&integrations::Status::Foreign)
-            && state_of(integrations::Client::LmStudio) == Some(&integrations::Status::ByLink),
-        format!("{:?}", d.clients),
-    );
-    st::select_client(integrations::Client::Cursor);
-    command(st::ID_CLIENT_CONNECT);
-    let cursor_entry = || -> Option<serde_json::Value> {
-        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(cursor.as_ref()?).ok()?).ok()?;
-        v["mcpServers"].get("gety").cloned()
-    };
-    pump_until(WAIT, || cursor_entry().is_some());
-    let entry = cursor_entry().unwrap_or_default();
-    let bearer = entry["headers"]["Authorization"].as_str().unwrap_or("").trim_start_matches("Bearer ").to_string();
-    r.check(
-        "connect Cursor writes a working MCP entry",
-        entry[integrations::MARKER_KEY] == integrations::MARKER
-            && entry["url"].as_str().is_some_and(|u| u.ends_with("/mcp"))
-            && engine.keys.verify(&bearer) == Some(Group::Mcp),
-        format!("{entry}"),
-    );
-    let vscode = integrations::Client::VsCode.config_path(&dirs);
-    let before = vscode.as_ref().and_then(|p| std::fs::read(p).ok());
-    st::select_client(integrations::Client::VsCode);
-    command(st::ID_CLIENT_CONNECT);
-    pump_for(Duration::from_millis(800));
-    let after = vscode.as_ref().and_then(|p| std::fs::read(p).ok());
-    r.check("connect VS Code leaves the user's own entry alone", before.is_some() && before == after, "the file changed");
-    st::select_client(integrations::Client::Cursor);
-    command(st::ID_CLIENT_REMOVE);
-    pump_until(WAIT, || cursor_entry().is_none());
-    r.check("remove Cursor entry and its key", cursor_entry().is_none() && !engine.keys.list(Group::Mcp).iter().any(|k| k.name == "cursor"), "entry or key left");
     r.info(format!("settings message: {}", st::control_text(st::ID_MESSAGE)));
     if let (Some(png), Some(h)) = (capture_to, st::hwnd()) {
         pump_for(Duration::from_millis(300));

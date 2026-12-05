@@ -64,7 +64,6 @@ gy-net       blocking HTTPS (rustls): redirects, env proxies, verified resumable
              downloads (connector packages, the Deno runtime, models)             ✔ P6
 gy-connect   custom connectors: manifests, Deno sandbox flags, own runner + SDK,
              GitHub/npm installers, version switching, poll scheduler             ✔ P6
-gy-integrate MCP client configuration writer (10 AI apps; JSON/JSONC, TOML, links) ✔ P5
 gy-cli       `gy`: `gety`-compatible command line, `serve`, stdio MCP bridge       ✔ P4
 gy-app       Windows desktop shell: tray, hotkey, search window, preview, settings ✔ P5
 gy-oracle    differential harness against the reference (Windows)                 ✔ P0

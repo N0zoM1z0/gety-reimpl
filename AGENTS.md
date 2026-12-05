@@ -106,9 +106,8 @@ passing with idle private bytes around 12–17 MB.
   downloads, the power governor, offline asset packages.
 - Engines: `gy-extract`, `gy-fts`, `gy-text`, `gy-search`, `gy-embed`,
   `gy-infer`, `gy-vector`, `gy-semantic`, `gy-ocr`; sources: `gy-catalog`,
-  `gy-fs`, `gy-ntfs`, `gy-service`, `gy-connect`; `gy-integrate` writes
-  MCP client configurations; `gy-cli` is `gy`; `gy-app` is the Windows
-  shell; `oracle/` drives the reference.
+  `gy-fs`, `gy-ntfs`, `gy-service`, `gy-connect`; `gy-cli` is `gy`;
+  `gy-app` is the Windows shell; `oracle/` drives the reference.
 - `docs/reverse-engineering/` — what the reference does (01 architecture,
   02 storage, 03 interfaces and MCP integrations, 04 search and ranking,
   05 paid-plan boundary, 06 chunking, 07 connectors).

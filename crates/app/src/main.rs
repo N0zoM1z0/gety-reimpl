@@ -61,9 +61,8 @@
 //!
 //! The portable parts — the view model ([`model`]), the string table
 //! ([`i18n`]) and the wizard's planning and state ([`scope`]) — build and
-//! test on every platform (the MCP client configuration writer is the
-//! portable `gy-integrate` crate, shared with the `gy` CLI); the Win32 modules are compiled on Windows only. System preview
-//! handlers run out of process (`prevhost.exe`) and are called from the UI
+//! test on every platform; the Win32 modules are compiled on Windows only.
+//! System preview handlers run out of process (`prevhost.exe`) and are called from the UI
 //! thread outside any window-state borrow.
 
 mod i18n;

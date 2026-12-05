@@ -258,7 +258,6 @@ strings! {
     SecIndexing => "Indexing", "索引";
     SecGeneral => "General", "常规";
     SecKeys => "API and MCP keys", "API 和 MCP 密钥";
-    SecConnect => "Connect AI apps", "连接 AI 应用";
     ColName => "Name", "名称";
     ColFolder => "Folder", "文件夹";
     ColDocuments => "Documents", "文档数";
@@ -274,7 +273,6 @@ strings! {
     BtnCreateMcp => "Create MCP key", "创建 MCP 密钥";
     BtnCreateApi => "Create API key", "创建 API 密钥";
     BtnCopy => "Copy", "复制";
-    BtnConnect => "Connect", "连接";
     BtnDataFolder => "Open data folder", "打开数据文件夹";
     BtnClose => "Close", "关闭";
     ChkOcr => "Recognise text in images and scanned pages (OCR)", "识别图片和扫描页面中的文字 (OCR)";
@@ -318,26 +316,6 @@ strings! {
     MsgSelectKey => "Select a key first.", "请先选择一个密钥。";
     MsgKeyRemoved => "Removed the {0} key \u{201C}{1}\u{201D}.", "已移除 {0} 密钥\u{201C}{1}\u{201D}。";
     MsgKeyCopied => "Key copied to the clipboard.", "密钥已复制到剪贴板。";
-    MsgConnecting => "Connecting {0}…", "正在连接 {0}…";
-    MsgAppMissing => "{0} is not installed", "{0} 未安装";
-    MsgForeignEntry => "{0} already has a \u{201C}gety\u{201D} server that gety-reimpl did not write", "{0} 已有一个并非由 gety-reimpl 写入的\u{201C}gety\u{201D}服务器";
-    MsgCannotRead => "cannot read {0}: {1}", "无法读取 {0}：{1}";
-    MsgGyMissing => "{0} is missing (Claude Desktop starts it as the MCP bridge)", "缺少 {0}（Claude Desktop 需要用它作为 MCP 桥接）";
-    MsgConnected => "{0} connected (key \u{201C}{1}\u{201D}). Restart it to load the gety server.", "{0} 已连接（密钥\u{201C}{1}\u{201D}）。重启它以加载 gety 服务器。";
-    MsgNotConnected => "Not connected: {0}", "未连接：{0}";
-    MsgServerRemoved => "Removed the gety server from {0}.", "已从 {0} 移除 gety 服务器。";
-    MsgNoServer => "{0} had no gety server.", "{0} 没有 gety 服务器。";
-    MsgNotRemoved => "Not removed: {0}", "未移除：{0}";
-    ClientMissing => "not installed", "未安装";
-    ClientNotConnected => "not connected", "未连接";
-    ClientConnected => "connected", "已连接";
-    ClientForeign => "has a \u{201C}gety\u{201D} entry not written by gety-reimpl (left alone)", "已有并非由 gety-reimpl 写入的\u{201C}gety\u{201D}条目（保持不变）";
-    ClientUnreadable => "configuration unreadable: {0}", "配置无法读取：{0}";
-    ClientByLink => "added through a link the app opens", "通过应用打开的链接添加";
-    MsgLinkOpened => "Opened {0}'s import link; confirm the gety server there.", "已打开 {0} 的导入链接；请在其中确认 gety 服务器。";
-    MsgSelectApp => "Select an app first.", "请先选择一个应用。";
-    ColApp => "App", "应用";
-    ColState => "State", "状态";
 
     // ---- scope wizard
     WizardTitle => "gety-reimpl \u{2014} choose what to index", "gety-reimpl \u{2014} 选择要索引的内容";

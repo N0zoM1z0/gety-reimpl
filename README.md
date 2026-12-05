@@ -85,7 +85,6 @@ crates/
   runtime/   gy-runtime   assembles a host from the engines; models, PDFium, power
   net/       gy-net       HTTPS and verified resumable downloads
   connect/   gy-connect   custom (Deno) connectors
-  integrate/ gy-integrate MCP client configuration writer (10 AI apps)
   cli/       gy-cli       `gy`: gety-compatible CLI, `serve`, MCP stdio bridge
   app/       gy-app       gety-reimpl.exe: tray, hotkey, search window with preview, settings (Windows)
 oracle/                   gy-oracle: runs the reference host invisibly and drives its CLI
@@ -98,7 +97,7 @@ docs/                     architecture, usage, inference, feature inventory, RE 
 
 - [AGENTS.md](AGENTS.md) — working on this repository: rules, workflow, open work
 - [Roadmap](ROADMAP.md) — phases P0–P6 and their gates
-- [Usage](docs/usage.md) — the desktop app, `gy serve` and the CLI, connecting AI apps
+- [Usage](docs/usage.md) — the desktop app, `gy serve` and the CLI, MCP keys
 - [Inference](docs/inference.md) — the ONNX engine: operators, kernels, parity with ONNX Runtime
 - [OCR](docs/ocr.md) — the OCR pipeline, parameters, accuracy and speed
 - [Architecture](docs/architecture.md) — process model, crates, data layout, performance levers

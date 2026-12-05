@@ -101,24 +101,11 @@ handler the pane says so and keeps the text.
   time* an API or MCP client wants documents; see *Data sharing* below).
 - **API and MCP keys**: create a key (shown once, with *Copy*), list and
   remove keys; the REST and MCP addresses.
-- **Connect AI apps**: a list of the supported apps and their state;
-  *Connect* / *Remove* act on the selected one (the same as `gy mcp
-  connect|disconnect <app>`, through the shared `gy-integrate` crate):
-  Claude Desktop (`mcpServers.gety` running `gy.exe mcp-proxy --key …`;
-  `gy.exe` must sit next to `gety-reimpl.exe`), Codex (`[mcp_servers.gety]`
-  in `config.toml`), Cursor, VS Code, OpenCode, Windsurf, Antigravity,
-  Gemini CLI, GitHub Copilot CLI (HTTP entries with an `Authorization`
-  header, in each app's own format and file) and LM Studio (its import
-  link is opened; confirm there).
-
-  Each connection gets its own MCP key (named after the app), replaced on
-  reconnect and revoked on removal. Files are edited in place: other
-  entries and settings keep their values and order (TOML files keep every
-  other line as written), the write is atomic, and our entry carries a
-  `gety-reimpl` marker. A `gety` entry without it is the user's and is
-  never overwritten or removed; nothing is created for an app that is not
-  installed. JSONC comments are dropped when such a file is rewritten.
-  Restart the app after connecting.
+- To use the MCP server from an AI app, create an MCP key here (or with
+  `gy mcp add <name>`, which also prints a ready `mcpServers` entry) and
+  add the MCP address and the key to the app's own configuration.
+  gety-reimpl does not edit other applications' configuration files: the
+  reference's *Connect AI apps* page is out of scope.
 
 ### Files and environment
 
@@ -183,9 +170,6 @@ gy index resume
 gy index boost [--stop]                 # full speed until done (AC power only)
 gy config list | get KEY | set KEY VALUE
 gy api add NAME | gy mcp add NAME       # keys for REST / MCP clients (shown once)
-gy mcp clients                          # AI apps found on this machine and whether they are connected
-gy mcp connect codex                    # create a key for the app and write its MCP entry (or print a link)
-gy mcp disconnect codex                 # remove our entry and the app's key
 gy mcp-proxy                            # stdio MCP bridge for clients that cannot speak HTTP
 gy stop
 ```

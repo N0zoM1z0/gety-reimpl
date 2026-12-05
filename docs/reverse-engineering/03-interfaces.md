@@ -150,6 +150,9 @@ in the bundle, grouped:
 
 ## MCP client integrations
 
+*Documented for reference only: gety-reimpl does not implement this
+feature (out of scope; see the roadmap).*
+
 The settings page lists 17 AI applications (front-end ids, in display
 order): `claude`, `codex`, `grok_build`, `cursor`, `vscode`,
 `cherry_studio`, `work_buddy`, `kimi_code`, `deepseek_harness`,
