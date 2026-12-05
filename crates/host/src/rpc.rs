@@ -206,13 +206,22 @@ impl Engine {
             "api.add" | "mcp.add" => {
                 let g = if method == "api.add" { Group::Api } else { Group::Mcp };
                 let name = s(&p, "name").unwrap_or("default");
-                match self.keys.add(g, name, crate::now_rfc3339()) {
+                let created = crate::now_rfc3339();
+                match self.keys.add(g, name, created.clone()) {
                     Ok(secret) => {
                         let ep = self.api_endpoint();
                         let base = ep.trim_end_matches('/');
-                        let mcp = format!("{}/mcp", base.strip_suffix("/api/v1").unwrap_or(base));
+                        let root = base.strip_suffix("/api/v1").unwrap_or(base);
+                        let mcp = format!("{root}/mcp");
                         let config = json!({"mcpServers": {"gety": {"type": "http", "url": mcp, "headers": {"Authorization": format!("Bearer {secret}")}}}});
-                        ok(json!({"name": name, "key": secret, "endpoint": ep, "mcp_servers_config": if g == Group::Mcp { config } else { Value::Null }}))
+                        let hint: String = secret.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+                        // The reference's answer: the key, its credential and the endpoint.
+                        ok(json!({
+                            "api_key": secret,
+                            "credential": {"client_type": if g == Group::Mcp { "mcp" } else { "api" }, "created_at": created, "folders": Value::Null, "key_hint": hint, "name": name, "scope": "all"},
+                            "endpoint": {"listen": root.strip_prefix("http://").unwrap_or(root), "mcp_url": mcp, "rest_url": ep, "state": "listening"},
+                            "mcp_servers_config": if g == Group::Mcp { config } else { Value::Null },
+                        }))
                     }
                     Err(e) => err("internal_error", e.to_string()),
                 }

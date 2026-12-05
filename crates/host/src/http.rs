@@ -3,15 +3,24 @@
 //! Routes (bearer key from `gy api add` / `gy mcp add`):
 //!
 //! ```text
-//! GET|POST /api/v1/search                         search (query string or JSON body)
+//! POST     /api/v1/search                         search, the reference's SearchQuery body
+//! GET      /api/v1/search?query=…                 the same from a query string (ours; the reference: 405)
 //! GET      /api/v1/connectors                     sources
 //! GET      /api/v1/connectors/{id}/docs/{doc}     document content
 //! GET      /api/v1/connectors/{id}/docs/{doc}/file the original file
 //! GET      /api/v1/workspaces                     saved searches
-//! GET      /api/v1/status                         host status
+//! GET      /api/v1/status                         host status (ours)
 //! POST     /mcp                                   MCP (streamable HTTP, JSON responses)
 //! GET      /                                      the web UI (a single page using the REST API)
 //! ```
+//!
+//! REST answers use the reference's envelope, checked against it live:
+//! `{"ok": true, "data": …, "error": null, "message": null, "ts": <ms>}`,
+//! errors `{"ok": false, "data": null, "error": "UNAUTHORIZED", "message":
+//! "…", "ts": …}` with 401, 400 (`REQUEST_VALIDATION_FAILED`), 404
+//! (`RESOURCE_NOT_FOUND`), 403 (data sharing) or 500. Search data is
+//! `{length, results, semantic_status, total}`, a document
+//! `{connector_id, doc_id, doc: {…}}`, connectors use camelCase fields.
 //!
 //! Connections are kept alive; requests are parsed strictly (bounded
 //! header and body sizes). Only loopback clients are accepted unless
@@ -205,17 +214,103 @@ fn auth(engine: &Engine, req: &Request) -> Option<(Group, String)> {
     engine.keys.verify_named(token.trim())
 }
 
-fn rpc_response(v: Value) -> Response {
+/// The reference's REST envelope around `data`, or around an error.
+fn envelope(status: u16, data: Value, error: Option<(&str, &str)>) -> Response {
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let (error, message) = match error {
+        Some((code, msg)) => (json!(code), json!(msg)),
+        None => (Value::Null, Value::Null),
+    };
+    Response::json(status, &json!({"ok": status < 400, "data": data, "error": error, "message": message, "ts": ts}))
+}
+
+fn rest_error(status: u16, code: &str, message: &str) -> Response {
+    envelope(status, Value::Null, Some((code, message)))
+}
+
+/// An engine answer as a REST response, its result reshaped by `shape`.
+fn rpc_response(v: Value, shape: impl FnOnce(Value) -> Value) -> Response {
     if v["ok"] == Value::Bool(true) {
-        return Response::json(200, &v["result"]);
+        return envelope(200, shape(v["result"].clone()), None);
     }
-    let status = match v["error"]["kind"].as_str() {
-        Some("resource_not_found" | "workspace_not_found") => 404,
-        Some("request_validation_failed" | "unsupported_page_retrieval" | "page_out_of_range") => 400,
-        Some("data_sharing_declined" | "data_sharing_cancelled" | "data_sharing_unavailable") => 403,
+    let kind = v["error"]["kind"].as_str().unwrap_or("internal_error");
+    let status = match kind {
+        "resource_not_found" | "workspace_not_found" => 404,
+        "request_validation_failed" | "unsupported_page_retrieval" | "page_out_of_range" | "out_of_scope" => 400,
+        "data_sharing_declined" | "data_sharing_cancelled" | "data_sharing_unavailable" => 403,
         _ => 500,
     };
-    Response::json(status, &json!({"error": {"code": v["error"]["kind"].as_str().unwrap_or("internal_error").to_uppercase(), "message": v["error"]["message"]}}))
+    let message = v["error"]["message"].as_str().unwrap_or("");
+    let message = if kind == "request_validation_failed" { format!("Failed to deserialize the JSON body into the target type: {message}") } else { message.to_string() };
+    rest_error(status, &kind.to_uppercase(), &message)
+}
+
+/// Search data as the reference's REST API gives it.
+fn rest_search(r: Value) -> Value {
+    let mut d = json!({"length": r["length"], "results": r["results"], "semantic_status": r["semantic_status"], "total": r["total_count"]});
+    if !r["facets"].is_null() {
+        d["facets"] = r["facets"].clone();
+    }
+    d
+}
+
+/// A source as the reference's REST API lists connectors.
+fn rest_connector(engine: &Engine, c: &Value) -> Value {
+    let id = c["id"].as_str().unwrap_or("");
+    let config = engine.sources().into_iter().find(|s| s.id == id);
+    let kind = c["type"].as_str().unwrap_or("folder");
+    let docs = c["documents"].as_u64().unwrap_or(0);
+    let extracted = c["extracted"].as_u64().unwrap_or(0);
+    let folders = config.as_ref().and_then(|s| engine.source_root(s)).map_or(0, |r| {
+        let cat = engine.catalog.read().unwrap();
+        cat.live_ids().filter(|&i| i != r && cat.is_dir(i) && cat.is_within(i, r)).count() as u64
+    });
+    let enabled = c["enabled"].as_bool().unwrap_or(true);
+    let state = if !enabled {
+        "stopped"
+    } else if extracted < docs || engine.pending() > 0 {
+        "updating"
+    } else {
+        "running"
+    };
+    let type_key = match kind {
+        "ntfs" => "root_volume",
+        k => k,
+    };
+    json!({
+        "id": id,
+        "name": c["name"],
+        "connectorTypeKey": type_key,
+        "description": if type_key == "custom" { Value::Null } else { json!(format!("{type_key}-description")) },
+        "enabled": enabled,
+        "lastUpdateTime": Value::Null,
+        "searchableDocCount": docs,
+        "totalDocCount": docs + folders,
+        "status": {"state": state, "detail": Value::Null},
+        "connectorSettings": {"ocr": {"enabled": engine.settings.bool("general.ocr.enabled")}},
+    })
+}
+
+/// A document as the reference's REST API gives it.
+fn rest_doc(d: Value) -> Value {
+    let mut doc = json!({
+        "id": d["doc_id"],
+        "title": d["title"],
+        "content": d["content"],
+        "content_format": d["content_format"],
+        "doc_type": d["doc_type"],
+        "doc_updated_at": d["update_time"],
+        "extraction_status": d["extraction_status"],
+        "hide_from_search": false,
+        "link": if d["path"].is_string() { json!({"type": "file", "data": d["path"]}) } else { json!({"type": "url", "data": d["url"]}) },
+        "metadata": if d["metadata"].is_object() { d["metadata"].clone() } else { json!({}) },
+        "original_file_size": d["size"],
+        "parent_id": d["parent_id"],
+    });
+    if !d["page_context"].is_null() {
+        doc["page_context"] = d["page_context"].clone();
+    }
+    json!({"connector_id": d["connector_id"], "doc_id": d["doc_id"], "doc": doc})
 }
 
 /// The web UI: one self-contained page; it asks for an API key and uses
@@ -241,14 +336,16 @@ fn route(engine: &Engine, req: &Request) -> Response {
         };
     }
     if segs.len() < 2 || segs[0] != "api" || segs[1] != "v1" {
-        return Response::json(404, &json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "no such route"}}));
+        return rest_error(404, "RESOURCE_NOT_FOUND", "no such route");
     }
     let Some((Group::Api, client)) = auth(engine, req) else {
-        return Response::json(401, &json!({"error": {"code": "UNAUTHORIZED", "message": "a valid API key is required"}}));
+        return rest_error(401, "UNAUTHORIZED", "Unauthorized");
     };
     let q = |k: &str| req.query.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+    let body_query = || serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v["query"].as_str().map(String::from));
     // Document data needs the user's consent when they asked to be asked.
     let shares = match (req.method.as_str(), &segs[2..]) {
+        ("POST", ["search"]) => Some(format!("search results for \"{}\"", body_query().unwrap_or_default())),
         (_, ["search"]) => Some(format!("search results for \"{}\"", q("query").or_else(|| q("q")).unwrap_or_default())),
         ("GET", ["connectors", _, "docs", d, ..]) => Some(format!("the content of document {d}")),
         _ => None,
@@ -256,7 +353,7 @@ fn route(engine: &Engine, req: &Request) -> Response {
     if let Some(what) = shares
         && let Err(e) = engine.check_sharing(&client, &what)
     {
-        return rpc_response(e);
+        return rpc_response(e, |v| v);
     }
     let qs = |k: &str| -> Vec<String> { req.query.iter().filter(|(a, _)| a == k).flat_map(|(_, v)| v.split(',').map(str::to_string)).collect() };
     match (req.method.as_str(), &segs[2..]) {
@@ -277,31 +374,36 @@ fn route(engine: &Engine, req: &Request) -> Response {
                 "update_time_to": q("update_time_to"),
                 "facets": q("facets").is_some_and(|v| v != "false"),
             });
-            rpc_response(engine.dispatch(&json!({"method": "search", "params": params})))
+            rpc_response(engine.dispatch(&json!({"method": "search", "params": params})), rest_search)
         }
         ("POST", ["search"]) => match serde_json::from_slice::<Value>(&req.body) {
-            Ok(p) => rpc_response(engine.dispatch(&json!({"method": "search", "params": p}))),
-            Err(e) => Response::json(400, &json!({"error": {"code": "REQUEST_VALIDATION_FAILED", "message": e.to_string()}})),
+            Ok(p) => rpc_response(engine.dispatch(&json!({"method": "search", "params": p})), rest_search),
+            Err(e) => rest_error(400, "REQUEST_VALIDATION_FAILED", &format!("Failed to parse the request body as JSON: {e}")),
         },
-        ("GET", ["connectors"]) => rpc_response(engine.dispatch(&json!({"method": "connector.list"}))),
-        ("GET", ["workspaces"]) => rpc_response(engine.dispatch(&json!({"method": "workspace.list"}))),
-        ("GET", ["status"]) => rpc_response(engine.dispatch(&json!({"method": "status"}))),
+        ("GET", ["connectors"]) => rpc_response(engine.dispatch(&json!({"method": "connector.list"})), |v| {
+            json!(v.as_array().map(|list| list.iter().map(|c| rest_connector(engine, c)).collect::<Vec<_>>()).unwrap_or_default())
+        }),
+        ("GET", ["workspaces"]) => rpc_response(engine.dispatch(&json!({"method": "workspace.list"})), |v| v),
+        ("GET", ["status"]) => rpc_response(engine.dispatch(&json!({"method": "status"})), |v| v),
         ("GET", ["connectors", c, "docs", d]) => {
             let n = |k: &str| q(k).and_then(|v| v.parse::<u64>().ok());
-            rpc_response(engine.dispatch(&json!({"method": "doc.get", "params": {
-                "connector_id": c, "doc_id": d, "page_start": n("page_start"), "page_end": n("page_end"), "offset": n("offset")}})))
+            rpc_response(
+                engine.dispatch(&json!({"method": "doc.get", "params": {
+                    "connector_id": c, "doc_id": d, "page_start": n("page_start"), "page_end": n("page_end"), "offset": n("offset")}})),
+                rest_doc,
+            )
         }
         ("GET", ["connectors", c, "docs", d, "file"]) => match engine.find_doc(c, d) {
             Some(id) => {
                 let path = engine.catalog.read().unwrap().path(id);
                 match std::fs::read(&path) {
                     Ok(bytes) => Response { status: 200, content_type: mime_for(&path).into(), body: bytes, headers: Vec::new() },
-                    Err(_) => Response::json(404, &json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "the file is gone"}})),
+                    Err(_) => rest_error(404, "RESOURCE_NOT_FOUND", "the file is gone"),
                 }
             }
-            None => Response::json(404, &json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "no such document"}})),
+            None => rest_error(404, "RESOURCE_NOT_FOUND", "please check your connector id or doc id"),
         },
-        _ => Response::json(404, &json!({"error": {"code": "RESOURCE_NOT_FOUND", "message": "no such route"}})),
+        _ => rest_error(404, "RESOURCE_NOT_FOUND", "no such route"),
     }
 }
 

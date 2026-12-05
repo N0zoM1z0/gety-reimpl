@@ -42,7 +42,7 @@ def main():
         dt = (time.perf_counter() - t) * 1000
         if r.status != 200:
             raise SystemExit(f"HTTP {r.status}: {data[:200]!r}")
-        return dt, json.loads(data).get("total_count")
+        return dt, (json.loads(data).get("data") or {}).get("total")
 
     for q in queries:
         run(q)

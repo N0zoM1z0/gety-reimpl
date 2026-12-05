@@ -57,7 +57,10 @@ let seq = 0, timer = 0, hits = [], current = -1;
 function api(path) {
   return fetch("/api/v1" + path, { headers: { Authorization: "Bearer " + key } }).then(async (r) => {
     if (r.status === 401) { localStorage.removeItem("gy-key"); key = ""; show(); throw new Error("unauthorized"); }
-    return r.json();
+    // REST answers {ok, data, error, message, ts}.
+    const e = await r.json();
+    if (!e.ok) throw new Error(e.message || e.error);
+    return e.data;
   });
 }
 function show() { $("login").hidden = !!key; $("app").hidden = !key; if (key) $("q").focus(); }
@@ -82,7 +85,7 @@ function search() {
   api("/search?" + p).then((r) => {
     if (my !== seq) return;
     hits = r.results || [];
-    $("status").textContent = `${r.total_count} results · ${Math.round(performance.now() - t0)} ms` + (r.semantic_status === "not_ready" ? " · semantic search getting ready" : "");
+    $("status").textContent = `${r.total} results · ${Math.round(performance.now() - t0)} ms` + (r.semantic_status === "not_ready" ? " · semantic search getting ready" : "");
     $("results").innerHTML = hits.map((h, i) => {
       const s = h.matched_strategies, badges = [s & 1 && "title", s & 2 && "content", s & 4 && "semantic"].filter(Boolean).map((b) => `<span class="badge">${b}</span>`).join("");
       const snips = (h.snippets || []).map((x) => `<div class="snip">… ${marked(x.highlighted_text)} …</div>`).join("");
@@ -97,8 +100,10 @@ function select(i) {
   document.querySelectorAll(".hit").forEach((el) => el.classList.toggle("sel", +el.dataset.i === i));
   if (i < 0) { $("preview").textContent = ""; return; }
   const h = hits[i];
-  api(`/connectors/${encodeURIComponent(h.connector_id)}/docs/${encodeURIComponent(h.doc_id)}`).then((d) => {
+  api(`/connectors/${encodeURIComponent(h.connector_id)}/docs/${encodeURIComponent(h.doc_id)}`).then((r) => {
     if (current !== i) return;
+    const d = r.doc || {};
+    d.path = d.link && d.link.data;
     const terms = $("q").value.trim().split(/\s+/).filter((w) => w.length > 1).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     const text = esc(d.content || "");
     $("preview").innerHTML = `<div class="title">${esc(d.title || "")}</div><div class="path">${esc(d.path || d.url || "")}</div><hr>` +

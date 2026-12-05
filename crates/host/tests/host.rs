@@ -129,7 +129,8 @@ fn index_search_rpc_and_mcp() {
     // Settings and keys.
     assert_eq!(e.dispatch(&json!({"method": "config.set", "params": {"key": "general.ocr.enabled", "value": "false"}}))["ok"], true);
     let k = e.dispatch(&json!({"method": "mcp.add", "params": {"name": "cursor"}}));
-    assert!(k["result"]["key"].as_str().unwrap().starts_with("gy_mcp_"));
+    assert!(k["result"]["api_key"].as_str().unwrap().starts_with("gy_mcp_"));
+    assert_eq!(k["result"]["credential"]["client_type"], "mcp");
 
     // Remove the source: everything goes.
     assert_eq!(e.dispatch(&json!({"method": "connector.remove", "params": {"id": "folder_1"}}))["result"]["removed"], true);
@@ -313,17 +314,37 @@ fn rest_workspaces_reindex_rebuild_and_time_filters() {
     e.add_source(&docs.to_string_lossy(), None).unwrap();
     assert!(e.wait_idle(Duration::from_secs(10)));
     let addr = gy_host::http::serve(e.clone(), 0, false).unwrap();
-    let key = e.dispatch(&json!({"method": "api.add", "params": {"name": "t"}}))["result"]["key"].as_str().unwrap().to_string();
+    let key = e.dispatch(&json!({"method": "api.add", "params": {"name": "t"}}))["result"]["api_key"].as_str().unwrap().to_string();
 
     // REST: a key is required; search and status work with one.
-    let (st, _) = http(addr, "GET /api/v1/search?query=budget HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-    assert_eq!(st, 401);
+    let (st, body) = http(addr, "GET /api/v1/search?query=budget HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert_eq!((st, &body["ok"], &body["error"], &body["data"]), (401, &json!(false), &json!("UNAUTHORIZED"), &Value::Null), "{body}");
     let (st, body) = http(addr, &format!("GET /api/v1/search?query=budget&ext=txt HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"));
     assert_eq!(st, 200, "{body}");
-    assert_eq!(body["total_count"], 1, "{body}");
-    assert_eq!(body["results"][0]["title"]["text"], "budget.txt");
+    assert_eq!((&body["ok"], &body["error"], &body["data"]["total"]), (&json!(true), &Value::Null, &json!(1)), "{body}");
+    assert_eq!(body["data"]["results"][0]["title"]["text"], "budget.txt");
+    // The reference's POST body (SearchQuery field names), its errors.
+    let post = |b: &str| http(addr, &format!("POST /api/v1/search HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len()));
+    let (st, body) = post(r#"{"query": "budget", "limit": 5, "semantic_search": false, "file_extensions": ["txt"], "connector_names_filter": null, "max_snippets": 1}"#);
+    assert_eq!((st, &body["data"]["total"], &body["data"]["semantic_status"]), (200, &json!(1), &json!("not_requested")), "{body}");
+    assert_eq!(body["data"]["results"][0]["snippets"].as_array().map(Vec::len), Some(1), "{body}");
+    let (st, body) = post(r#"{"query": "budget", "limit": "many"}"#);
+    assert_eq!((st, &body["error"]), (400, &json!("REQUEST_VALIDATION_FAILED")), "{body}");
+    // A document, the connectors.
+    let hit = &post(r#"{"query": "budget"}"#).1["data"]["results"][0];
+    let (c, d) = (hit["connector_id"].as_str().unwrap().to_string(), hit["doc_id"].as_str().unwrap().to_string());
+    let (st, body) = http(addr, &format!("GET /api/v1/connectors/{c}/docs/{d} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!((&body["data"]["doc_id"], &body["data"]["doc"]["id"], &body["data"]["doc"]["link"]["type"]), (&json!(d), &json!(d), &json!("file")), "{body}");
+    assert!(body["data"]["doc"]["content"].as_str().is_some_and(|t| t.contains("budget")) && body["data"]["doc"]["parent_id"].is_string(), "{body}");
+    let (st, body) = http(addr, &format!("GET /api/v1/connectors/{c}/docs/0 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"));
+    assert_eq!((st, &body["error"]), (404, &json!("RESOURCE_NOT_FOUND")), "{body}");
+    let (st, body) = http(addr, &format!("GET /api/v1/connectors HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"));
+    let first = &body["data"][0];
+    assert_eq!((st, &first["connectorTypeKey"], &first["searchableDocCount"]), (200, &json!("folder"), &json!(2)), "{body}");
+    assert!(first["totalDocCount"].as_u64() >= Some(3) && first["status"]["state"].is_string(), "{body}");
     let (st, body) = http(addr, &format!("GET /api/v1/status HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"));
-    assert_eq!((st, body["indexing"]["files"].as_u64()), (200, Some(2)), "{body}");
+    assert_eq!((st, body["data"]["indexing"]["files"].as_u64()), (200, Some(2)), "{body}");
 
     // Workspaces scope a search by name.
     let sub = docs.join("sub").to_string_lossy().into_owned();
@@ -381,7 +402,7 @@ fn data_sharing_asks_when_configured() {
     e.add_source(&docs.to_string_lossy(), None).unwrap();
     assert!(e.wait_idle(Duration::from_secs(10)));
     let addr = gy_host::http::serve(e.clone(), 0, false).unwrap();
-    let key = e.dispatch(&json!({"method": "api.add", "params": {"name": "notes-bot"}}))["result"]["key"].as_str().unwrap().to_string();
+    let key = e.dispatch(&json!({"method": "api.add", "params": {"name": "notes-bot"}}))["result"]["api_key"].as_str().unwrap().to_string();
     let search = |q: &str| http(addr, &format!("GET /api/v1/search?query={q} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n"));
     let mcp_search = || {
         let r = gy_host::mcp::handle_as(&e, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "Search", "arguments": {"query": "budget"}}}), "cursor").unwrap();
@@ -394,7 +415,7 @@ fn data_sharing_asks_when_configured() {
 
     // Nobody to ask: refused with a hint.
     let (st, body) = search("budget");
-    assert_eq!((st, body["error"]["code"].as_str()), (403, Some("DATA_SHARING_UNAVAILABLE")), "{body}");
+    assert_eq!((st, body["error"].as_str()), (403, Some("DATA_SHARING_UNAVAILABLE")), "{body}");
     let (is_err, text) = mcp_search();
     assert!(is_err && text.contains("data_sharing_unavailable"), "{text}");
     // Non-data routes stay open.
@@ -404,18 +425,18 @@ fn data_sharing_asks_when_configured() {
     let deny = Arc::new(Gate(Consent::Deny, Mutex::new(Vec::new())));
     e.set_sharing_gate(Some(deny.clone()));
     let (st, body) = search("budget");
-    assert_eq!((st, body["error"]["code"].as_str()), (403, Some("DATA_SHARING_DECLINED")), "{body}");
+    assert_eq!((st, body["error"].as_str()), (403, Some("DATA_SHARING_DECLINED")), "{body}");
     assert_eq!(deny.1.lock().unwrap()[0], ("notes-bot".to_string(), "search results for \"budget\"".to_string()));
 
     let allow = Arc::new(Gate(Consent::Allow, Mutex::new(Vec::new())));
     e.set_sharing_gate(Some(allow.clone()));
     let (st, body) = search("budget");
-    assert_eq!((st, body["total_count"].as_u64()), (200, Some(2)), "{body}");
+    assert_eq!((st, body["data"]["total"].as_u64()), (200, Some(2)), "{body}");
     assert!(!mcp_search().0);
     assert_eq!(allow.1.lock().unwrap().last().unwrap().0, "cursor");
 
     e.set_sharing_gate(Some(Arc::new(Gate(Consent::Cancel, Mutex::new(Vec::new())))));
-    assert_eq!(search("budget").1["error"]["code"], "DATA_SHARING_CANCELLED");
+    assert_eq!(search("budget").1["error"], "DATA_SHARING_CANCELLED");
     e.stop();
     let _ = std::fs::remove_dir_all(base);
 }

@@ -85,21 +85,52 @@ The running host writes `run\host.json` in the base directory:
 
 Served by the host on `127.0.0.1:31226` (all interfaces when
 `general.api_lan_access_enabled`), under `/api/v1`, authenticated with a
-bearer key from `gety api add`:
+bearer key from `gety api add`. Confirmed live on 2026-12-05
+(`gy-oracle bench` / `rest-probe` on a throw-away profile):
 
-| Route (methods to be confirmed live) | Purpose |
+| Route | Answer |
 | --- | --- |
-| `/api/v1/search` | Same parameters and response as the CLI search |
-| `/api/v1/connectors` | Connectors (filesystem ones with `rootPath`) |
-| `/api/v1/connectors/{connector_id}/docs/{doc_id}` | Document content (pages, offset) |
-| `/api/v1/connectors/{connector_id}/docs/{doc_id}/file` | The original file (for previews), refused for paths inside connector folders or missing files |
-| `/api/v1/workspaces` | Saved workspaces |
+| `POST /api/v1/search` | `SearchQuery` JSON body (below); `GET` gets 405 with an empty body |
+| `GET /api/v1/connectors` | list of `{id, name, connectorTypeKey (folder, root_volume, …), description ("folder-description"), enabled, lastUpdateTime, searchableDocCount, totalDocCount (documents + folders), status: {state, detail}, connectorSettings: {ocr: {enabled}}}`; states seen in the binary: pending, running, updating, retrying, stopped |
+| `GET /api/v1/connectors/{connector_id}/docs/{doc_id}` | `{connector_id, doc_id, doc: {id, title, content, content_format, doc_type, doc_updated_at, extraction_status, hide_from_search, link: {type, data}, metadata, original_file_size, parent_id}}`; with `page_start`/`page_end` the content is that page range and `doc.page_context` is `{requestedStart, requestedEnd, actualStart, actualEnd, clamped, totalPages}` |
+| `GET /api/v1/connectors/{connector_id}/docs/{doc_id}/file` | The original file (for previews), refused for paths inside connector folders or missing files |
+| `GET /api/v1/workspaces` | Saved workspaces |
 
-Error codes (shared with MCP): `INTERNAL_ERROR`,
-`REQUEST_VALIDATION_FAILED`, `RESOURCE_NOT_FOUND`, `PAGE_OUT_OF_RANGE`,
-`UNSUPPORTED_PAGE_RETRIEVAL`, `UNAUTHORIZED`, `DATA_SHARING_DECLINED`,
-`DATA_SHARING_CANCELLED`, `DATA_SHARING_UNAVAILABLE`, `OUT_OF_SCOPE`,
-`QUOTA_EXCEEDED`, `WORKSPACE_NOT_FOUND`.
+Every answer is an envelope `{"ok": bool, "data": …, "error": null |
+"CODE", "message": null | "text", "ts": <ms since 1970>}`; errors have
+`data: null` and the HTTP status 401 (`UNAUTHORIZED`, message
+"Unauthorized"), 400 (`REQUEST_VALIDATION_FAILED`, e.g. "Failed to
+deserialize the JSON body into the target type: limit: invalid type…"),
+404 (`RESOURCE_NOT_FOUND`, "please check your connector id or doc id").
+
+`SearchQuery` (from the binary: `gety_server::api::server::search`):
+`query`, `limit`, `semantic_search`, `connector_names_filter`, `folders`,
+`file_extensions`, `match_scopes`, `update_time_filter`, `sort_by`,
+`sort_order`, `max_snippets`, `max_snippet_len_in_chars`, `workspace` (no
+offset). The answer's `data` is `{length, results, semantic_status,
+total}`; results are the CLI's, plus `total_pages` for paged documents
+and `page_num` on snippets (`{highlighted_text, utf16_chars_offset,
+utf16_chars_len, page_num}`). The shape of `update_time_filter` is not
+confirmed.
+
+Other error codes (shared with MCP): `INTERNAL_ERROR`,
+`PAGE_OUT_OF_RANGE`, `UNSUPPORTED_PAGE_RETRIEVAL`,
+`DATA_SHARING_DECLINED`, `DATA_SHARING_CANCELLED`,
+`DATA_SHARING_UNAVAILABLE`, `OUT_OF_SCOPE`, `QUOTA_EXCEEDED`,
+`WORKSPACE_NOT_FOUND`.
+
+`gety api add <name> --json` answers `{api_key, credential: {client_type,
+created_at, folders, key_hint, name, scope}, endpoint: {listen, mcp_url,
+rest_url, state}, mcp_servers_config}`.
+
+gety-reimpl answers the same envelope and shapes. It also keeps `GET
+/api/v1/search?query=…` (query-string parameters `limit`, `offset`,
+`semantic`, `connector`, `ext`, `match_scope`, `folder`, `workspace`,
+`sort_by`, `sort_order`, `update_time_from`, `update_time_to`, `facets`)
+and `GET /api/v1/status`, and reads `update_time_filter` as `{from, to}`
+(or `{start, end}`). `max_snippet_len_in_chars` is accepted and ignored
+(windows are 160 UTF-16 units). Page numbers (`total_pages`,
+`page_num`, page ranges) are not stored yet.
 
 **Data sharing control.** `general.data_sharing_control` decides whether
 API/MCP access needs confirmation: `always_allow`, or ask every time (a

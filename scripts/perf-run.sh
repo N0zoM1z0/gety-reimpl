@@ -72,7 +72,7 @@ printf 'indexed %s documents in %.1f s\n' "${files}" "$(echo "${t1} - ${t0}" | b
 sleep 3
 echo "idle after indexing: $(mem ${HOST_PID})"
 echo "index on disk: $(du -sh "${GY_HOME}/data" | cut -f1) (full text $(du -sh "${GY_HOME}/data/fts" | cut -f1), catalog $(du -sh "${GY_HOME}/data/catalog.gycat" | cut -f1); corpus $(du -sh "${CORPUS}" | cut -f1))"
-KEY="$("${GY}" --json api add bench | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["key"])')"
+KEY="$("${GY}" --json api add bench | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["api_key"])')"
 API="$("${GY}" --json status | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["host"]["api"])')"
 python3 -I tools/bench/query_bench.py "${API}" "${KEY}" 5 "${QUERY_ARGS[@]}"
 echo "after queries: $(mem ${HOST_PID})"

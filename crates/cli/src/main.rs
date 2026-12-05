@@ -284,8 +284,8 @@ fn run(raw: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
             let method = format!("{cmd}.{}", if sub.is_empty() { "list" } else { sub });
             let r = call(&a, &method, json!({"name": arg(1)}))?;
             print(&a, &r, |v| {
-                if let Some(k) = v["key"].as_str() {
-                    println!("key (shown once): {k}\nendpoint: {}", v["endpoint"].as_str().unwrap_or(""));
+                if let Some(k) = v["api_key"].as_str() {
+                    println!("key (shown once): {k}\nREST: {}\nMCP:  {}", v["endpoint"]["rest_url"].as_str().unwrap_or(""), v["endpoint"]["mcp_url"].as_str().unwrap_or(""));
                     if !v["mcp_servers_config"].is_null() {
                         println!("{}", serde_json::to_string_pretty(&v["mcp_servers_config"]).unwrap_or_default());
                     }

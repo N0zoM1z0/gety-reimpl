@@ -378,7 +378,7 @@ fn on_command(hwnd: HWND, id: usize, code: u32) {
             let name = if name.is_empty() { "default".to_string() } else { name };
             let method = if id == ID_KEY_MCP { "mcp.add" } else { "api.add" };
             app::dispatch(method, json!({"name": name}), move |v| {
-                if let Some(secret) = v["result"]["key"].as_str() {
+                if let Some(secret) = v["result"]["api_key"].as_str() {
                     with(|s| set_text(s.ctl(ID_SECRET), secret));
                 }
                 after(result_message(&v, t(S::MsgKeyCreated)));

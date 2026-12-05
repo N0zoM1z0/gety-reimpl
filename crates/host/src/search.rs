@@ -16,6 +16,10 @@ const SEMANTIC_K: usize = 30;
 /// "Recently updated" tag window.
 const RECENT_SECS: u64 = 7 * 24 * 3600;
 
+/// Search parameters: the CLI's names, and (as aliases) the field names of
+/// the reference's REST `SearchQuery` body (`semantic_search`,
+/// `connector_names_filter`, `file_extensions`, `match_scopes`,
+/// `update_time_filter`, `max_snippets`). `null` reads as absent.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct SearchParams {
@@ -23,11 +27,15 @@ pub struct SearchParams {
     pub limit: Option<usize>,
     pub offset: usize,
     /// `false` disables the semantic path (`--no-semantic-search`).
+    #[serde(alias = "semantic_search")]
     pub semantic: Option<bool>,
     /// Connector names or ids.
+    #[serde(alias = "connector_names_filter", deserialize_with = "nullable")]
     pub connectors: Vec<String>,
+    #[serde(alias = "file_extensions", deserialize_with = "nullable")]
     pub extensions: Vec<String>,
     /// Any of `title`, `content`, `semantic` (empty = all).
+    #[serde(alias = "match_scopes", deserialize_with = "nullable")]
     pub match_scope: Vec<String>,
     /// `default` or `update_time`.
     pub sort_by: Option<String>,
@@ -35,11 +43,31 @@ pub struct SearchParams {
     pub sort_order: Option<String>,
     pub update_time_from: Option<String>,
     pub update_time_to: Option<String>,
+    /// The REST body's time range, `{from, to}` (also `start`/`end`; ISO
+    /// 8601 dates or times): fills `update_time_from`/`_to` when they are
+    /// unset. The reference's exact shape is not confirmed.
+    pub update_time_filter: Option<Value>,
+    #[serde(deserialize_with = "nullable")]
     pub folders: Vec<String>,
     pub workspace: Option<String>,
+    /// Snippets per result (default 2, at most 10).
+    pub max_snippets: Option<usize>,
     /// Add `facets` (counts per connector, extension and update time) over
     /// all matches.
     pub facets: bool,
+}
+
+/// A list that may be `null` (an absent `Option<Vec>` of the reference).
+fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
+}
+
+impl SearchParams {
+    /// `update_time_from`/`_to`, or the ends of `update_time_filter`.
+    fn time_range(&self) -> (Option<String>, Option<String>) {
+        let end = |keys: &[&str]| self.update_time_filter.as_ref().and_then(|f| keys.iter().find_map(|k| f.get(*k)?.as_str().map(String::from)));
+        (self.update_time_from.clone().or_else(|| end(&["from", "start"])), self.update_time_to.clone().or_else(|| end(&["to", "end"])))
+    }
 }
 
 /// Per-stage timings of a search, logged when `GY_TRACE` is set.
@@ -99,7 +127,7 @@ impl Engine {
         let mut connectors = p.connectors.clone();
         let mut folders = p.folders.clone();
         let mut exts = p.extensions.clone();
-        let (mut from, mut to) = (p.update_time_from.clone(), p.update_time_to.clone());
+        let (mut from, mut to) = p.time_range();
         if let Some(name) = &p.workspace {
             let w = self
                 .workspaces()
@@ -225,7 +253,10 @@ impl Engine {
         // Snippets of the whole page in one pass (each stored block read once).
         let file_keys: Vec<u64> = page.iter().map(|f| f.key).filter(|k| k & crate::custom::CUSTOM_BIT == 0).collect();
         let mut snips: std::collections::HashMap<u64, (Vec<crate::plug::Snippet>, bool)> = match &self.content {
-            Some(c) if !q.is_empty() => file_keys.iter().copied().zip(c.snippets_many(&file_keys, &q, 2)).filter_map(|(k, r)| r.map(|r| (k, r))).collect(),
+            Some(c) if !q.is_empty() => {
+                let n = p.max_snippets.unwrap_or(2).min(10);
+                file_keys.iter().copied().zip(c.snippets_many(&file_keys, &q, n)).filter_map(|(k, r)| r.map(|r| (k, r))).collect()
+            }
             Some(c) => file_keys.iter().copied().zip(c.snippets_many(&file_keys, &q, 0)).filter_map(|(k, r)| r.map(|(_, md)| (k, (Vec::new(), md)))).collect(),
             None => Default::default(),
         };
@@ -430,6 +461,7 @@ impl Engine {
             "update_time": gy_core::time::filetime_to_rfc3339(mtime, crate::local_offset_secs(gy_core::time::filetime_to_unix(mtime) as i64)),
             "size": cat.size(id),
             "path": cat.path(id),
+            "parent_id": cat.file_ref(cat.parent(id)).to_string(),
             "extraction_status": cat.state(id).as_str(),
             "content": body,
         }))
