@@ -1,0 +1,52 @@
+# One query per line; blank lines and lines starting with '#' are ignored.
+# Single words (title and content, varying document frequency)
+galaxy
+telescope
+budget
+recipe
+noodle
+index
+the
+# Prefixes and partial words
+gal
+budg
+teles
+# Case and accents
+GALAXY
+Galaxy
+cafe
+café
+zurich
+# Multi-word: planted phrases (verbatim in some docs, scattered in others)
+quarterly budget report
+black hole telescope
+garlic noodle recipe
+search index latency
+hotel visa itinerary
+# Multi-word: unrelated terms
+galaxy recipe
+invoice airport
+# Chinese
+预算
+季度 预算 报表
+红烧 面条 菜谱
+望远镜
+星系观测
+笔记
+归档
+# Japanese / Korean
+東京
+검색
+# Code identifiers
+getUserName
+parse_config_file
+user name
+config
+# Numbers and folders
+2023
+drafts
+final
+# Semantic-only style queries (no literal overlap)
+how much money did we spend this quarter
+cooking dinner with spicy food
+looking at stars at night
