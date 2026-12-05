@@ -1,0 +1,29 @@
+# Queries for a mixed corpus of papers (arXiv: ML, NLP, optics, neuroscience,
+# probability, economics), public-domain books and short notes.
+neural network
+language model
+large language models
+reinforcement learning policy
+optical fiber
+laser pulse
+random walk
+brownian motion
+probability distribution
+economic growth
+labor market
+brain activity
+neurons
+transformer attention
+the old man
+said the king
+white whale
+pride and prejudice
+the war
+time machine
+budget report
+travel invoice
+galaxy
+kernel latency
+quantum
+gradient descent convergence
+monte carlo simulation

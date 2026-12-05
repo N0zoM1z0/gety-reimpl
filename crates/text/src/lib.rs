@@ -131,14 +131,14 @@ fn is_ascii_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t'..=b'\r')
 }
 
-/// Call `f(folded_token)` for every token of `text`: the same tokens in
-/// the same order as [`for_each_token`], without their offsets, much
-/// faster on ASCII text. Tokens never span whitespace, so the text is cut
-/// at ASCII whitespace; pure ASCII pieces take a byte loop (letter/digit
-/// runs lower-cased, any other byte a token of its own), everything else
-/// goes through [`for_each_token`]. `buf` and `lower` are scratch space
-/// reused across calls.
-pub fn for_each_term(text: &str, buf: &mut String, lower: &mut Vec<u8>, mut f: impl FnMut(&[u8])) {
+/// Call `f(folded_token, start, end)` for every token of `text`: exactly
+/// what [`for_each_token`] produces, much faster on ASCII text. Tokens
+/// never span whitespace, so the text is cut at ASCII whitespace; pure
+/// ASCII pieces take a byte loop (letter/digit runs lower-cased, any other
+/// byte a token of its own), everything else goes through
+/// [`for_each_token`]. `buf` and `lower` are scratch space reused across
+/// calls.
+pub fn for_each_token_fast(text: &str, buf: &mut String, lower: &mut Vec<u8>, mut f: impl FnMut(&str, usize, usize)) {
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -153,25 +153,35 @@ pub fn for_each_term(text: &str, buf: &mut String, lower: &mut Vec<u8>, mut f: i
         // character boundaries.
         let piece = &text[start..i];
         if !piece.is_ascii() {
-            for_each_token(piece, buf, |t, _, _| f(t.as_bytes()));
+            for_each_token(piece, buf, |t, s, e| f(t, start + s, start + e));
             continue;
         }
         let p = piece.as_bytes();
         let mut k = 0;
         while k < p.len() {
+            let s = k;
             if p[k].is_ascii_alphanumeric() {
                 lower.clear();
                 while k < p.len() && p[k].is_ascii_alphanumeric() {
                     lower.push(p[k].to_ascii_lowercase());
                     k += 1;
                 }
-                f(lower);
             } else {
-                f(&p[k..k + 1]);
+                lower.clear();
+                lower.push(p[k]);
                 k += 1;
             }
+            // SAFETY: `lower` holds ASCII bytes only, which are valid UTF-8.
+            f(unsafe { std::str::from_utf8_unchecked(lower) }, start + s, start + k);
         }
     }
+}
+
+/// Call `f(folded_token)` for every token of `text`: the same tokens in
+/// the same order as [`for_each_token`], without their offsets (see
+/// [`for_each_token_fast`]).
+pub fn for_each_term(text: &str, buf: &mut String, lower: &mut Vec<u8>, mut f: impl FnMut(&[u8])) {
+    for_each_token_fast(text, buf, lower, |t, _, _| f(t.as_bytes()));
 }
 
 /// All tokens of `text` (convenience form of [`for_each_token`]).
@@ -221,6 +231,11 @@ mod tests {
             v
         };
         let slow = |s: &str| tokens(s).into_iter().map(|t| t.text).collect::<Vec<_>>();
+        let fast_offsets = |s: &str| {
+            let mut v = Vec::new();
+            for_each_token_fast(s, &mut String::new(), &mut Vec::new(), |t, a, b| v.push(Token { text: t.to_string(), start: a, end: b }));
+            v
+        };
         let mut seed = 7u64;
         for len in 0..600 {
             let mut s = String::new();
@@ -229,6 +244,7 @@ mod tests {
                 s.push(alphabet[(seed >> 33) as usize % alphabet.len()]);
             }
             assert_eq!(fast(&s), slow(&s), "{s:?}");
+            assert_eq!(fast_offsets(&s), tokens(&s), "{s:?}");
         }
         for s in ["", "   ", "ABC def_ghi", "Zürich, café", "parse_config_file()", "x\u{b}y\u{c}z", "budget-report 2024 预算 Report"] {
             assert_eq!(fast(s), slow(s), "{s:?}");

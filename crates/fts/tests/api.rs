@@ -422,3 +422,41 @@ fn parallel_scoring_matches_one_segment() {
         }
     }
 }
+
+#[test]
+fn long_documents_prefixes_and_snippets() {
+    let tmp = TempDir::new("long");
+    let idx = Index::open(tmp.path()).unwrap();
+    // 300 KB of filler with the term only near the end; 200 KB of
+    // three-byte characters; a short document.
+    let mut long = "alpha beta gamma delta ".repeat(14_000);
+    long.push_str("the distant target appears here. ");
+    long.push_str(&"omega ".repeat(500));
+    let cjk = "预算报表".repeat(17_000);
+    let short = "a short target note";
+    idx.upsert(1, &long, Format::Plain).unwrap();
+    idx.upsert(2, &cjk, Format::Plain).unwrap();
+    idx.upsert(3, short, Format::Plain).unwrap();
+    let q = Query::parse("target");
+    for committed in [false, true] {
+        if committed {
+            idx.commit().unwrap();
+        }
+        let got = idx.map_content_prefixes(&[1, 2, 3, 9], 2, 1000, &|t, _, cut| (t.to_string(), cut));
+        assert_eq!(got[0].as_ref().map(|(t, c)| (t.len(), *c)), Some((1000, true)));
+        let (t2, c2) = got[1].clone().unwrap();
+        assert!(c2 && t2.len() <= 1000 && t2.len() > 990 && t2.chars().all(|c| "预算报表".contains(c)), "{}", t2.len());
+        assert_eq!(got[2], Some((short.to_string(), false)));
+        assert!(got[3].is_none());
+        // The term lies far past the first chunk: found, at the right offset.
+        let s = idx.snippets(1, &q, 2);
+        assert_eq!(s.len(), 1, "committed {committed}");
+        let units: Vec<u16> = long.encode_utf16().collect();
+        let span = String::from_utf16(&units[s[0].utf16_offset..s[0].utf16_offset + s[0].utf16_len]).unwrap();
+        assert!(span.contains("distant target appears"), "{span}");
+        let many = idx.snippets_many(&[1, 3, 2], &q, 2, 2);
+        assert_eq!(many[0].as_ref().unwrap().0, s);
+        assert_eq!(many[1].as_ref().unwrap().0[0].text, short);
+        assert!(many[2].as_ref().unwrap().0.is_empty());
+    }
+}

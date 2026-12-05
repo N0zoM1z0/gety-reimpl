@@ -167,6 +167,11 @@ pub struct Engine {
     /// Bumped on every catalog change (search caches, snapshot scheduling).
     pub generation: AtomicU64,
     saved_generation: AtomicU64,
+    /// Searches answered since the heap was last trimmed, and when the
+    /// last one finished (`Instant` as milliseconds since `born`).
+    pub(crate) searches_untrimmed: AtomicU64,
+    pub(crate) last_search_ms: AtomicU64,
+    born: Instant,
     errors: Mutex<Vec<(String, String)>>,
     /// Address the REST/MCP server actually listens on.
     pub api_url: Mutex<Option<String>>,
@@ -180,6 +185,7 @@ pub struct Engine {
 impl Engine {
     /// Open the profile at `paths` (creating it) with the given engines.
     pub fn open(paths: Paths, parts: Parts) -> std::io::Result<Arc<Engine>> {
+        limit_malloc_arenas();
         paths.create()?;
         let settings = Settings::open(&paths.settings());
         let keys = KeyStore::open(&paths.keys());
@@ -217,6 +223,9 @@ impl Engine {
             stopping: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             saved_generation: AtomicU64::new(1),
+            searches_untrimmed: AtomicU64::new(0),
+            last_search_ms: AtomicU64::new(0),
+            born: Instant::now(),
             errors: Mutex::new(Vec::new()),
             api_url: Mutex::new(None),
             watchers: Mutex::new(Vec::new()),
@@ -878,6 +887,12 @@ impl Engine {
                     trim_heap();
                 }
             }
+            // Searches over large documents free big buffers on several
+            // threads: hand them back once the searching stops for a while.
+            if self.searches_untrimmed.load(Ordering::SeqCst) > 0 && self.ms_since_birth().saturating_sub(self.last_search_ms.load(Ordering::SeqCst)) > 3000 {
+                self.searches_untrimmed.store(0, Ordering::SeqCst);
+                trim_heap();
+            }
             let expired = self.paused_until.lock().unwrap().is_some_and(|u| crate::now_unix() as u64 >= u);
             if expired {
                 self.resume_ai();
@@ -1017,6 +1032,33 @@ fn absolute(p: &Path) -> String {
 struct PauseState {
     paused: bool,
     until: Option<u64>,
+}
+
+impl Engine {
+    pub(crate) fn ms_since_birth(&self) -> u64 {
+        self.born.elapsed().as_millis() as u64
+    }
+
+    /// Note a finished search (for trimming the heap after a burst).
+    pub(crate) fn searched(&self) {
+        self.last_search_ms.store(self.ms_since_birth(), Ordering::SeqCst);
+        self.searches_untrimmed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Bound glibc's malloc arenas (once per process): searches and extraction
+/// run on short-lived threads, and every new thread may otherwise get an
+/// arena of its own that keeps its freed memory.
+pub fn limit_malloc_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: mallopt only changes allocator tuning; called before the
+        // host starts its threads.
+        ONCE.call_once(|| unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 4);
+        });
+    }
 }
 
 /// Return freed heap pages to the operating system (best effort).

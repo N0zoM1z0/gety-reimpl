@@ -18,7 +18,7 @@ use crate::segment::Out;
 use crate::util::{corrupt, le_u32, le_u64};
 use std::cell::RefCell;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 
 /// Target uncompressed block size. Small enough that reading one
 /// document (snippets, the proximity re-rank of up to 200 candidates)
@@ -27,6 +27,9 @@ use std::io;
 /// writers use it: segments with other block sizes read the same.
 pub const BLOCK_BYTES: usize = 8 * 1024;
 pub const INDEX_ENTRY: usize = 16;
+/// Target size of the compressed blocks inside a zstd frame (a large
+/// document is one frame): prefix reads decode only the blocks they need.
+const TARGET_CBLOCK: u32 = 4 * 1024;
 
 pub struct StoreWriter {
     start: u64,
@@ -49,7 +52,13 @@ impl StoreWriter {
             next_doc: 0,
             raw: Vec::new(),
             index: Vec::new(),
-            cctx: zstd::bulk::Compressor::new(level)?,
+            cctx: {
+                let mut c = zstd::bulk::Compressor::new(level)?;
+                // Small compressed blocks inside a large document's frame:
+                // a prefix read stops after the first few.
+                c.set_parameter(zstd::zstd_safe::CParameter::TargetCBlockSize(TARGET_CBLOCK))?;
+                c
+            },
         })
     }
 
@@ -239,11 +248,73 @@ impl<'a> StoreView<'a> {
         Ok(())
     }
 
+    /// Like [`with_docs`](Self::with_docs), with each text cut to at most
+    /// `max` bytes (at a character boundary; `f` is told whether it was
+    /// cut). A block larger than the prefixes asked for (a large document
+    /// has a block of its own) is decompressed only as far as they reach.
+    pub fn with_doc_prefixes(&self, b: usize, docs: &[u32], max: usize, f: &mut dyn FnMut(usize, u8, &str, bool)) -> io::Result<()> {
+        let r = self.raw_block(b)?;
+        if (r.raw_len as usize) <= max.saturating_add(BLOCK_BYTES) {
+            let block = unpack(&r)?;
+            for (i, &d) in docs.iter().enumerate() {
+                let (fmt, t) = block.doc(d.wrapping_sub(block.first_doc) as usize)?;
+                let cut = floor_char_boundary(t, max);
+                f(i, fmt, &t[..cut], cut < t.len());
+            }
+            return Ok(());
+        }
+        let mut dec = zstd::stream::read::Decoder::with_buffer(&r.packed[..])?;
+        let mut head = [0u8; 4];
+        dec.read_exact(&mut head)?;
+        let n = u32::from_le_bytes(head) as usize;
+        if n != r.n_docs as usize || 4 + 4 * (n + 1) > r.raw_len as usize {
+            return Err(corrupt("document block has the wrong count"));
+        }
+        let mut offsets = vec![0u8; 4 * (n + 1)];
+        dec.read_exact(&mut offsets)?;
+        let off = |i: usize| le_u32(&offsets, 4 * i) as usize;
+        let mut spans = Vec::with_capacity(docs.len());
+        for &d in docs {
+            let i = d.wrapping_sub(r.first_doc) as usize;
+            if i >= n || off(i) >= off(i + 1) {
+                return Err(corrupt("document block index out of range"));
+            }
+            // Format byte plus at most `max` text bytes.
+            spans.push((off(i), off(i + 1).min(off(i).saturating_add(1 + max)), off(i + 1)));
+        }
+        let need = spans.iter().map(|s| s.1).max().unwrap_or(0);
+        let mut payload = Vec::with_capacity(need);
+        (&mut dec).take(need as u64).read_to_end(&mut payload)?;
+        for (i, &(a, b, end)) in spans.iter().enumerate() {
+            let bytes = payload.get(a..b).filter(|s| !s.is_empty()).ok_or_else(|| corrupt("document out of block"))?;
+            let text = match std::str::from_utf8(&bytes[1..]) {
+                Ok(t) => t,
+                // Cut inside a character: keep the complete ones.
+                Err(e) if e.error_len().is_none() && b < end => std::str::from_utf8(&bytes[1..1 + e.valid_up_to()]).expect("valid prefix"),
+                Err(_) => return Err(corrupt("document text is not UTF-8")),
+            };
+            f(i, bytes[0], text, b < end);
+        }
+        Ok(())
+    }
+
     pub fn doc(&self, doc: u32) -> io::Result<(u8, String)> {
         let block = self.block(self.block_of(doc))?;
         let (f, t) = block.doc(doc.wrapping_sub(block.first_doc) as usize)?;
         Ok((f, t.to_string()))
     }
+}
+
+/// The largest character boundary of `s` at or below `max`.
+pub fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
+    }
+    let mut i = max;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 /// Decompress a block read with [`StoreView::raw_block`].

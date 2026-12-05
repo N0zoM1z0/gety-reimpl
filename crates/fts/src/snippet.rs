@@ -1,12 +1,17 @@
 //! Snippets rebuilt from the stored text.
 //!
-//! The document is re-tokenized with `gy-text`; tokens matching a query
+//! The document is re-tokenized with `gy-text` (its ASCII fast path); tokens matching a query
 //! term are *hits*. Windows of at most [`WINDOW`] UTF-16 code units are
 //! chosen greedily: the densest cluster of hits (most distinct terms, then
 //! most hits, then earliest) becomes the core of the first window, which is
 //! widened with context on both sides without cutting a token (starting at
 //! a sentence or line start when one is in reach); the next window is
 //! chosen the same way among the hits outside the windows already taken.
+//!
+//! Texts longer than [`CHUNK`] are searched chunk by chunk (cut at
+//! whitespace): the first chunk that matches the query gives the snippets,
+//! so a book costs what its first matching 16 KiB cost. Chunks without any
+//! query term are skipped after a fast scan.
 //!
 //! Highlights cover each hit token; a token matched only by a prefix term
 //! is highlighted over the typed prefix (as the reference does), and hits
@@ -16,7 +21,7 @@
 //! lengths still describe the original span.
 
 use crate::{Format, Snippet};
-use gy_text::{Query, fold_char, for_each_token, is_searchable};
+use gy_text::{Query, fold_char, for_each_token_fast, is_searchable};
 
 /// Maximum window length in UTF-16 code units.
 pub const WINDOW: usize = 160;
@@ -33,8 +38,53 @@ struct Tok {
     searchable: bool,
 }
 
-/// Matching state of one document against a query.
+/// Longest text searched for snippets as a whole.
+pub const CHUNK: usize = 16 * 1024;
+
+/// Up to `max` snippets of `text` for `q`, best first (in the first chunk
+/// that matches, for texts over [`CHUNK`] bytes).
 pub fn snippets(text: &str, format: Format, q: &Query, max: usize) -> Vec<Snippet> {
+    if text.len() <= CHUNK {
+        return snippets_whole(text, format, q, max);
+    }
+    let (mut start, mut u16_start) = (0usize, 0usize);
+    let (mut buf, mut lower) = (String::new(), Vec::new());
+    while start < text.len() {
+        let end = chunk_end(text, start);
+        let chunk = &text[start..end];
+        let mut any = false;
+        gy_text::for_each_term(chunk, &mut buf, &mut lower, |t| {
+            any = any || q.terms().iter().any(|qt| if qt.prefix { t.starts_with(qt.text.as_bytes()) } else { t == qt.text.as_bytes() });
+        });
+        if any {
+            let mut found = snippets_whole(chunk, format, q, max);
+            if !found.is_empty() {
+                for s in &mut found {
+                    s.utf16_offset += u16_start;
+                }
+                return found;
+            }
+        }
+        u16_start += gy_text::utf16_len(chunk);
+        start = end;
+    }
+    Vec::new()
+}
+
+/// End of the chunk starting at `start`: the last ASCII whitespace in the
+/// second half of the next [`CHUNK`] bytes (tokens never span it), else a
+/// character boundary.
+fn chunk_end(text: &str, start: usize) -> usize {
+    let limit = start + CHUNK;
+    if limit >= text.len() {
+        return text.len();
+    }
+    let b = text.as_bytes();
+    (start + CHUNK / 2..limit).rev().find(|&i| matches!(b[i], b' ' | b'\t'..=b'\r')).map(|i| i + 1).unwrap_or_else(|| crate::store::floor_char_boundary(text, limit).max(start + 1))
+}
+
+/// Snippets of `text` searched as a whole.
+fn snippets_whole(text: &str, format: Format, q: &Query, max: usize) -> Vec<Snippet> {
     if max == 0 || q.is_empty() {
         return Vec::new();
     }
@@ -42,12 +92,12 @@ pub fn snippets(text: &str, format: Format, q: &Query, max: usize) -> Vec<Snippe
     let mut present = vec![false; terms.len()];
     let mut toks: Vec<Tok> = Vec::new();
     let (mut bpos, mut upos) = (0usize, 0usize);
-    let mut buf = String::new();
+    let (mut buf, mut lower) = (String::new(), Vec::new());
     let advance = |to: usize, bpos: &mut usize, upos: &mut usize| {
         *upos += gy_text::utf16_len(&text[*bpos..to]);
         *bpos = to;
     };
-    for_each_token(text, &mut buf, |t, s, e| {
+    for_each_token_fast(text, &mut buf, &mut lower, |t, s, e| {
         advance(s, &mut bpos, &mut upos);
         let u0 = upos;
         advance(e, &mut bpos, &mut upos);

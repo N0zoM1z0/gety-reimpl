@@ -12,7 +12,7 @@
 //! index (e.g. `build/perf/home/data/fts` after `scripts/perf-run.sh`): the
 //! best 1000 documents by BM25, then for queries of two or more terms the
 //! proximity scan of the best 200 (reading their text, `min_interval`) on
-//! four threads.
+//! four threads, and snippets of the best 20.
 //!
 //! The corpus mixes English-like text (Zipf-distributed pseudo-words from a
 //! 30 k vocabulary) and Chinese (Zipf over 3 500 characters), 2–10 KB per
@@ -277,7 +277,8 @@ fn search(dir: &Path, queries: &[String]) {
             let t = Instant::now();
             if q.terms().len() >= 2 {
                 let keys: Vec<u64> = hits.iter().take(200).filter(|h| h.terms >= 2).map(|h| h.key).collect();
-                std::hint::black_box(idx.map_contents(&keys, 4, &|text, _| gy_text::min_interval(text, &q)));
+                // As gy-runtime does: the first 32 KiB of each candidate.
+                std::hint::black_box(idx.map_content_prefixes(&keys, 4, 32 * 1024, &|text, _, _| gy_text::min_interval(text, &q)));
             }
             rr.push(t.elapsed());
         }
@@ -286,16 +287,24 @@ fn search(dir: &Path, queries: &[String]) {
         let mut rd = Vec::new();
         for _ in 0..30 {
             let t = Instant::now();
-            std::hint::black_box(idx.map_contents(&keys, 4, &|text, _| text.len()));
+            std::hint::black_box(idx.map_content_prefixes(&keys, 4, 32 * 1024, &|text, _, _| text.len()));
             rd.push(t.elapsed());
         }
+        let page: Vec<u64> = hits.iter().take(20).map(|h| h.key).collect();
+        let mut sn = Vec::new();
+        for _ in 0..10 {
+            let t = Instant::now();
+            std::hint::black_box(idx.snippets_many(&page, &q, 2, 4));
+            sn.push(t.elapsed());
+        }
         println!(
-            "{text:<24} bm25 p50 {:5.2} ms min {:5.2} ms | re-rank p50 {:5.2} ms min {:5.2} ms (reading alone {:5.2} ms)",
+            "{text:<24} bm25 p50 {:5.2} ms min {:5.2} ms | re-rank p50 {:5.2} ms min {:5.2} ms (reading alone {:5.2} ms) | snippets of 20 p50 {:5.2} ms",
             pct(&mut bm, 0.5),
             pct(&mut bm, 0.0),
             pct(&mut rr, 0.5),
             pct(&mut rr, 0.0),
-            pct(&mut rd, 0.5)
+            pct(&mut rd, 0.5),
+            pct(&mut sn, 0.5)
         );
     }
 }

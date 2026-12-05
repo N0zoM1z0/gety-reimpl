@@ -64,13 +64,54 @@ blocks are 8 KiB instead of 16 KiB (reading 200 candidates 3.2 → 2.1 ms,
 index +4 %). `cargo run --release -p gy-fts --example bench -- search
 <dir> QUERY...` times BM25 and the re-rank on an existing index.
 
+### A real-document corpus
+
+`scripts/perf-run.sh --corpus build/real/corpus --queries
+tools/bench/real_queries.txt --name real` on 20 184 files, 612 MB: 144
+arXiv papers as PDF (six fields, 504 MB with figures, ~50–150 KB of text
+each), 40 public-domain books as plain text (Project Gutenberg, 30 MB,
+up to 3.2 MB each) and 20 000 synthetic notes; 27 queries (paper topics,
+phrases from the books, multi-word mostly). Downloaded for local tests
+only, never committed.
+
+| Metric | First run | After the fixes below |
+| --- | ---: | ---: |
+| Index (PDF text through PDFium, OCR and semantic off) | 31 s | 21–34 s |
+| Index on disk | 41 MB | 41 MB |
+| Search latency p50 / p90 / p99 | 152 / 393 / 699 ms | 12 / 22 / 31 ms |
+| — full text of a multi-word query (median / max) | 76 / 321 ms | 4.5 / 29 ms |
+| — rendering 20 results with snippets (median / max) | 25 / 504 ms | 4 / 16 ms |
+| Host right after the queries | 226 MB RSS | 85 MB RSS (trimmed 3 s later) |
+| Host idle after a restart and one round of queries | 174 MB anonymous | 13 MB anonymous |
+
+The synthetic corpus hid all of this: its documents are 2 KB. Books and
+papers made the proximity re-rank and the snippets read and re-tokenise
+whole documents (a 3 MB book per result), and per-query threads left
+the freed buffers in glibc's per-thread arenas. Fixes (2026-12-05):
+
+- The re-rank scans the first 32 KiB of each candidate.
+- Snippets of a page come from the first 16 KiB chunk of each document
+  that matches; documents without a match there are searched chunk by
+  chunk over their first 512 KiB (chunks without a query term skipped
+  after a fast scan); matches further in give no snippet.
+  `Index::snippets` for a single document still searches it all.
+- Prefix reads decompress only what they need: blocks larger than the
+  prefix are decoded as a stream, and new segments write their zstd
+  frames as ~4 KiB compressed blocks (`TargetCBlockSize`), so a prefix of
+  a large document costs that prefix, not the document (same size on
+  disk).
+- Snippets tokenise through the ASCII fast path (`for_each_token_fast`,
+  identical tokens and offsets).
+- The Linux host caps glibc at four malloc arenas and trims the heap 3 s
+  after the last search.
+
 ## Targets
 
 | Metric | Target |
 | --- | ---: |
 | Host private memory, idle, models unloaded (~100 k documents) | < 60 MB — met (12–19 MB) |
 | Host private memory while embedding | < 150 MB — met (53 MB) |
-| Title + content query, 100 k documents (p99) | < 20 ms — met (11.5 ms; 27 ms before 2026-12-05 under heavier load) |
+| Title + content query, 100 k documents (p99) | < 20 ms — met (11–14 ms; 27 ms before 2026-12-05 under heavier load); real-document corpus 31 ms |
 | Semantic query including query embedding (p99, CPU) | < 40 ms — met (≤ 10 ms on 101 documents) |
 | Index size on disk vs reference database (text-heavy corpus) | ≤ 50 % — not compared on the same corpus yet |
 | Embedding throughput vs reference ONNX Runtime CPU | ≥ 1× — met (1.3–2×) |

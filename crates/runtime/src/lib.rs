@@ -99,6 +99,9 @@ impl Extractor for FileExtractor {
 
 /// Candidates re-ranked with the proximity bonus.
 const PROXIMITY_RERANK: usize = 200;
+/// Text of each candidate scanned for the proximity bonus (bytes): enough
+/// for any ordinary document, a bounded cost for books.
+const PROXIMITY_PREFIX: usize = 32 * 1024;
 const PROXIMITY_WEIGHT: f64 = 0.38;
 /// Threads reading candidates' text for the proximity re-rank.
 const RERANK_THREADS: usize = 4;
@@ -124,13 +127,14 @@ impl ContentIndex for Fts {
         // query terms occur close together gain 0.38·(m−1)/gap over their
         // BM25 (a probe with equal-length documents reproduces every
         // two-term ordering with it). Positions are not indexed, so only
-        // the best BM25 candidates are re-tokenised and re-ranked.
+        // the best BM25 candidates are re-tokenised and re-ranked, each
+        // over its first PROXIMITY_PREFIX bytes.
         if q.terms().len() >= 2 {
             // Only documents holding two or more of the terms can gain.
             let n = hits.len().min(PROXIMITY_RERANK);
             let slots: Vec<usize> = (0..n).filter(|&i| multi[i]).collect();
             let keys: Vec<u64> = slots.iter().map(|&i| hits[i].0).collect();
-            let bonus = self.0.map_contents(&keys, RERANK_THREADS, &|text, _| match gy_text::min_interval(text, q) {
+            let bonus = self.0.map_content_prefixes(&keys, RERANK_THREADS, PROXIMITY_PREFIX, &|text, _, _| match gy_text::min_interval(text, q) {
                 (m, Some(gap)) if gap > 0 => PROXIMITY_WEIGHT * (m - 1) as f64 / gap as f64,
                 _ => 0.0,
             });

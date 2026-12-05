@@ -242,6 +242,7 @@ impl Engine {
         trace.mark("render");
         let facets = p.facets.then(|| self.facets(&cat, &fused, now_ft));
         trace.finish(&p.query);
+        self.searched();
         let summary = crate::keys::hex_of(&crate::keys::sha256(format!("{}{}", p.query, crate::now_rfc3339()).as_bytes()));
         let mut out = json!({
             "summary_id": format!("{}-{}-{}-{}-{}", &summary[0..8], &summary[8..12], &summary[12..16], &summary[16..20], &summary[20..32]),

@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
 # Performance run of our host on a bulk synthetic corpus (Linux/WSL2).
 #
-# Usage: ./scripts/perf-run.sh [-n DOCS] [--corpus DIR]
+# Usage: ./scripts/perf-run.sh [-n DOCS] [--corpus DIR] [--queries FILE] [--name NAME]
 #
 # Generates DOCS text/Markdown files (default 100 000) once, indexes them
-# with semantic indexing off, then reports indexing time, index size on
-# disk, memory (RSS and anonymous RSS) idle after indexing and after
-# queries, cold start time of a restarted host and REST query latency.
-# Runs at low CPU priority; the profile lives under build/perf/.
+# with semantic indexing and OCR off, then reports indexing time, index
+# size on disk, memory (RSS and anonymous RSS) idle after indexing and
+# after queries, cold start time of a restarted host and REST query
+# latency (tools/bench/query_bench.py; --queries FILE for other queries).
+# Runs at low CPU priority; the profile lives in build/perf/NAME (default
+# home). PDFs use $GY_PDFIUM, else re-cache/pdfium when it is unpacked.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${ROOT_DIR}"
 N=100000
 CORPUS=""
+QUERY_ARGS=()
+NAME=home
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -n) N="$2"; shift ;;
     --corpus) CORPUS="$2"; shift ;;
+    --queries) QUERY_ARGS=(--queries "$2"); shift ;;
+    --name) NAME="$2"; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift
@@ -28,10 +34,13 @@ if [[ ! -d "${CORPUS}" ]]; then
 fi
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" nice -n 10 cargo build --release -q -p gy-cli
 GY="${ROOT_DIR}/target/release/gy"
-export GY_HOME="${ROOT_DIR}/build/perf/home"
+export GY_HOME="${ROOT_DIR}/build/perf/${NAME}"
 rm -rf "${GY_HOME}"
 mkdir -p "${GY_HOME}/data"
-echo '{"general": {"semantic": {"enabled": false}}}' >"${GY_HOME}/data/settings.json"
+echo '{"general": {"semantic": {"enabled": false}, "ocr": {"enabled": false}}}' >"${GY_HOME}/data/settings.json"
+if [[ -z "${GY_PDFIUM:-}" && -f "${ROOT_DIR}/re-cache/pdfium/lib/libpdfium.so" ]]; then
+  export GY_PDFIUM="${ROOT_DIR}/re-cache/pdfium/lib/libpdfium.so"
+fi
 
 mem() { # pid -> "rss MB / anon MB"
   awk '/^VmRSS/ {r=$2} /^RssAnon/ {a=$2} END {printf "RSS %.1f MB, anonymous %.1f MB", r/1024, a/1024}' "/proc/$1/status"
@@ -62,10 +71,10 @@ files="$("${GY}" --json status | python3 -I -c 'import json,sys; print(json.load
 printf 'indexed %s documents in %.1f s\n' "${files}" "$(echo "${t1} - ${t0}" | bc)"
 sleep 3
 echo "idle after indexing: $(mem ${HOST_PID})"
-echo "index on disk: $(du -sh "${GY_HOME}/data" | cut -f1) (corpus $(du -sh "${CORPUS}" | cut -f1))"
+echo "index on disk: $(du -sh "${GY_HOME}/data" | cut -f1) (full text $(du -sh "${GY_HOME}/data/fts" | cut -f1), catalog $(du -sh "${GY_HOME}/data/catalog.gycat" | cut -f1); corpus $(du -sh "${CORPUS}" | cut -f1))"
 KEY="$("${GY}" --json api add bench | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["key"])')"
 API="$("${GY}" --json status | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["host"]["api"])')"
-python3 -I tools/bench/query_bench.py "${API}" "${KEY}" 5
+python3 -I tools/bench/query_bench.py "${API}" "${KEY}" 5 "${QUERY_ARGS[@]}"
 echo "after queries: $(mem ${HOST_PID})"
 
 "${GY}" stop >/dev/null; wait "${HOST_PID}" 2>/dev/null || true
@@ -75,6 +84,6 @@ t1=$(date +%s.%N)
 printf 'cold start to a serving host: %.0f ms\n' "$(echo "(${t1} - ${t0}) * 1000" | bc)"
 wait_idle
 API="$("${GY}" --json status | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["host"]["api"])')"
-python3 -I tools/bench/query_bench.py "${API}" "${KEY}" 1 | head -1
+python3 -I tools/bench/query_bench.py "${API}" "${KEY}" 1 "${QUERY_ARGS[@]}" | head -1
 sleep 3
 echo "idle after restart: $(mem ${HOST_PID})"

@@ -87,14 +87,13 @@ tool. Feature-level status lives in
 Measured gaps and unfinished items, roughly by value. Numbers come from the
 gates above and [docs/performance-baseline.md](docs/performance-baseline.md).
 
-- **Search latency**: p99 11.5 ms on 100 k documents (target 20 ms, met;
-  `docs/performance-baseline.md`). What remains of a multi-word query is
-  BM25 (~2 ms) and the proximity re-rank (~3 ms), which decompresses and
-  re-tokenises up to 200 candidates. That cost grows with document size
-  (a 100 KB PDF text is read whole), so large real corpora can be slower
-  than the synthetic one. The structural fix is positions in the postings
-  (no text reads, and the bonus for every match as the reference computes
-  it) at the cost of a larger index; not started.
+- **Search latency**: p99 11–14 ms on 100 k synthetic documents and
+  31 ms on a corpus of real papers and books (target 20 ms;
+  `docs/performance-baseline.md`). Long documents are now bounded: the
+  proximity re-rank reads 32 KiB of each candidate and snippets 16 KiB
+  (512 KiB when no match is near the start). Positions in the postings
+  (the reference's exact bonus for every match) remain the structural
+  option; not needed at these numbers.
 - **Lexical order** (26/41 identical): the rest are title ties the
   reference breaks arbitrarily per process (not reproducible) and
   three-term content weights the BM25 probe does not pin down

@@ -190,6 +190,10 @@ pub struct Stats {
 const FLUSH_TEXT_BYTES: usize = 32 << 20;
 /// ...or this many postings.
 const FLUSH_POSTINGS: usize = 4 << 20;
+/// Text searched for snippets of one result of a page (bytes): matches
+/// further into a document give no snippet.
+const SNIPPET_SCAN: usize = 512 * 1024;
+
 /// zstd level of the document store.
 const ZSTD_LEVEL: i32 = 3;
 /// A merge takes the next larger segment while it is at most this many
@@ -563,6 +567,18 @@ impl Index {
     /// decompressed once, and blocks are spread over up to `threads`
     /// threads — the cheap way to look at many documents' text at once.
     pub fn map_contents<T: Send>(&self, keys: &[DocKey], threads: usize, f: &(dyn Fn(&str, Format) -> T + Sync)) -> Vec<Option<T>> {
+        self.map_content_prefixes(keys, threads, usize::MAX, &|t, fmt, _| f(t, fmt))
+    }
+
+    /// As [`map_contents`](Self::map_contents) with every text cut to at
+    /// most `max` bytes (at a character boundary); `f` also learns whether
+    /// the text was cut. Large documents are decompressed only as far as
+    /// the prefix reaches.
+    pub fn map_content_prefixes<T: Send>(&self, keys: &[DocKey], threads: usize, max: usize, f: &(dyn Fn(&str, Format, bool) -> T + Sync)) -> Vec<Option<T>> {
+        let cut = |t: &str, fmt: Format| {
+            let n = store::floor_char_boundary(t, max);
+            f(&t[..n], fmt, n < t.len())
+        };
         let mut out: Vec<Option<T>> = (0..keys.len()).map(|_| None).collect();
         // (source id, block) -> documents of that block to read.
         let mut groups: FxHashMap<(u64, usize), BlockReads> = FxHashMap::default();
@@ -572,13 +588,13 @@ impl Index {
                 let Some(loc) = g.keys.get(key) else { continue };
                 if loc.src == g.active.id {
                     let (t, fmt) = g.active.text(loc.doc);
-                    out[slot] = Some(f(t, fmt));
+                    out[slot] = Some(cut(t, fmt));
                     continue;
                 }
                 match g.sources.iter().find(|s| s.id == loc.src).map(|s| &s.kind) {
                     Some(Kind::Frozen(m)) => {
                         let (t, fmt) = m.text(loc.doc);
-                        out[slot] = Some(f(t, fmt));
+                        out[slot] = Some(cut(t, fmt));
                     }
                     Some(Kind::Disk(seg)) if loc.doc < seg.n_docs => {
                         let b = seg.store().block_of(loc.doc);
@@ -593,7 +609,11 @@ impl Index {
             let mut got = Vec::new();
             for r in part {
                 let ids: Vec<u32> = r.docs.iter().map(|d| d.1).collect();
-                let _ = r.seg.store().with_docs(r.block, &ids, &mut |i, fmt, t| got.push((r.docs[i].0, f(t, Format::from_u8(fmt)))));
+                let _ = if max == usize::MAX {
+                    r.seg.store().with_docs(r.block, &ids, &mut |i, fmt, t| got.push((r.docs[i].0, f(t, Format::from_u8(fmt), false))))
+                } else {
+                    r.seg.store().with_doc_prefixes(r.block, &ids, max, &mut |i, fmt, t, cut| got.push((r.docs[i].0, f(t, Format::from_u8(fmt), cut))))
+                };
             }
             got
         };
@@ -616,13 +636,30 @@ impl Index {
     /// Snippets (as [`Index::snippets`]) and the stored format of several
     /// documents, reading each compressed block once, in parallel.
     pub fn snippets_many(&self, keys: &[DocKey], q: &gy_text::Query, max: usize, threads: usize) -> Vec<Option<(Vec<Snippet>, Format)>> {
-        self.map_contents(keys, threads, &|text, format| (snippet::snippets(text, format, q, max), format))
+        // The first chunk of every document; documents with no match there
+        // (long ones matching further on) are searched again over their
+        // first SNIPPET_SCAN bytes. Matches beyond that get no snippet:
+        // a page of results stays fast whatever the documents' size.
+        let mut out = self.map_content_prefixes(keys, threads, snippet::CHUNK, &|text, format, cut| (snippet::snippets(text, format, q, max), format, cut));
+        let again: Vec<usize> = (0..keys.len()).filter(|&i| out[i].as_ref().is_some_and(|(s, _, cut)| s.is_empty() && *cut)).collect();
+        if !again.is_empty() {
+            let more_keys: Vec<DocKey> = again.iter().map(|&i| keys[i]).collect();
+            let more = self.map_content_prefixes(&more_keys, threads, SNIPPET_SCAN, &|text, format, cut| (snippet::snippets(text, format, q, max), format, cut));
+            for (i, r) in again.into_iter().zip(more) {
+                if r.is_some() {
+                    out[i] = r;
+                }
+            }
+        }
+        out.into_iter().map(|r| r.map(|(s, format, _)| (s, format))).collect()
     }
 
     /// Up to `max` snippets of `key` for `q`, best first; none when the
     /// document does not match. Windows hold at most 160 UTF-16 units of
     /// the original text, start and end on token boundaries and do not
-    /// overlap; every hit inside a window is highlighted.
+    /// overlap; every hit inside a window is highlighted. The whole text is
+    /// searched (see [`snippets_many`](Self::snippets_many) for a bounded
+    /// search of many documents).
     pub fn snippets(&self, key: DocKey, q: &gy_text::Query, max: usize) -> Vec<Snippet> {
         match self.content(key) {
             Some((text, format)) => snippet::snippets(&text, format, q, max),
