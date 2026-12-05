@@ -70,6 +70,101 @@ const BUILTIN_PATH_GLOBS: &[&str] = &["**/nt_qq/nt_db/**", "**/pdd/cmtdata/**"];
 const TEMP_WORDS: &[&str] = &["cache", "cached", "log", "logs", "temp", "tmp"];
 const TEMP_DIR_NAMES: &[&str] = &["node_modules", "venv"];
 
+/// A glob compiled once: its lower-cased characters and a run of literal
+/// characters every match contains (a cheap test before matching).
+#[derive(Clone, Debug, Default)]
+struct Glob {
+    chars: Vec<char>,
+    literal: String,
+}
+
+impl Glob {
+    fn new(pattern: &str) -> Glob {
+        let chars: Vec<char> = pattern.to_lowercase().chars().collect();
+        let literal = required_literal(&chars);
+        Glob { chars, literal }
+    }
+
+    /// `text` must be lower-cased already.
+    fn matches(&self, text: &str) -> bool {
+        text.contains(self.literal.as_str()) && glob_at(&self.chars, &text.chars().collect::<Vec<_>>())
+    }
+}
+
+/// The longest run of characters a glob matches only literally: every
+/// matching text contains it. A `/` right after `**` is left out (`**/`
+/// also matches nothing), classes and wildcards end a run.
+fn required_literal(p: &[char]) -> String {
+    let (mut best, mut cur) = (String::new(), String::new());
+    let mut flush = |cur: &mut String| {
+        if cur.len() > best.len() {
+            best = cur.clone();
+        }
+        cur.clear();
+    };
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '*' => {
+                flush(&mut cur);
+                let deep = p.get(i + 1) == Some(&'*');
+                i += if deep { 2 } else { 1 };
+                if deep && p.get(i) == Some(&'/') {
+                    i += 1;
+                }
+            }
+            '?' => {
+                flush(&mut cur);
+                i += 1;
+            }
+            '[' => {
+                flush(&mut cur);
+                // A class matches one character; an unterminated one is a
+                // literal `[`, left out to stay on the safe side.
+                i = class(p, i, '\0').map_or(i + 1, |(_, next)| next);
+            }
+            c => {
+                cur.push(c);
+                i += 1;
+            }
+        }
+    }
+    flush(&mut cur);
+    best
+}
+
+thread_local! {
+    /// Scratch for lower-cased names and normalised paths.
+    static SCRATCH: std::cell::RefCell<(String, String)> = const { std::cell::RefCell::new((String::new(), String::new())) };
+}
+
+/// `name` lower-cased into `out` (ASCII without allocating).
+fn lower_into(name: &str, out: &mut String) {
+    out.clear();
+    if name.is_ascii() {
+        out.push_str(name);
+        out.make_ascii_lowercase();
+    } else {
+        out.push_str(&name.to_lowercase());
+    }
+}
+
+/// [`normalize_path`] into `out` (ASCII without allocating).
+fn normalize_into(p: &str, out: &mut String) {
+    out.clear();
+    if !p.is_ascii() {
+        out.push_str(&normalize_path(p));
+        return;
+    }
+    out.extend(p.bytes().map(|b| if b == b'\\' { '/' } else { b.to_ascii_lowercase() as char }));
+    while out.ends_with('/') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+}
+
 /// Compiled filter.
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
@@ -77,6 +172,9 @@ pub struct Filter {
     exts: Vec<String>,
     /// User folders plus the expanded built-in system folders.
     folders: Vec<String>,
+    name_globs: Vec<Glob>,
+    /// Built-in and user path globs, normalised.
+    path_globs: Vec<Glob>,
 }
 
 impl Filter {
@@ -84,7 +182,9 @@ impl Filter {
         let exts = s.exclude_exts.iter().map(|e| e.trim_start_matches('.').to_lowercase()).collect();
         let mut folders: Vec<String> = s.exclude_folders.iter().map(|f| normalize_path(f)).collect();
         folders.extend(SYSTEM_DIR_PATHS.iter().filter_map(|p| expand_env(p)).map(|p| normalize_path(&p)));
-        Filter { s, exts, folders }
+        let name_globs = s.filename_glob_patterns.iter().map(|g| Glob::new(g)).collect();
+        let path_globs = BUILTIN_PATH_GLOBS.iter().map(|g| Glob::new(g)).chain(s.path_glob_patterns.iter().map(|g| Glob::new(&normalize_path(g)))).collect();
+        Filter { s, exts, folders, name_globs, path_globs }
     }
 
     pub fn settings(&self) -> &FilterSettings {
@@ -102,45 +202,44 @@ impl Filter {
             .filter(|f| !(r == **f || (r.starts_with(f.as_str()) && r.as_bytes().get(f.len()) == Some(&b'/'))))
             .cloned()
             .collect();
-        Filter { s: self.s.clone(), exts: self.exts.clone(), folders }
+        Filter { folders, ..self.clone() }
     }
 
     /// Whether an entry is excluded. `path` is its full path, `name` its
     /// last component.
     pub fn excludes(&self, path: &str, name: &str, attrs: FileAttributes, is_dir: bool) -> bool {
-        let lname = name.to_lowercase();
         if self.s.hidden_files && (attrs.intersects(FileAttributes::HIDDEN) || name.starts_with('.')) {
             return true;
         }
         if self.s.system_files && attrs.intersects(FileAttributes::SYSTEM) {
             return true;
         }
-        if self.s.temp_files
-            && (lname.starts_with("~$")
-                || (is_dir && TEMP_DIR_NAMES.contains(&lname.as_str()))
-                || word_components(name).any(|w| TEMP_WORDS.iter().any(|t| t.eq_ignore_ascii_case(w))))
-        {
-            return true;
-        }
-        if is_dir && SYSTEM_DIR_NAMES.contains(&lname.as_str()) {
-            return true;
-        }
-        if !is_dir && let Some(e) = ext_of(&lname) && self.exts.iter().any(|x| x == e) {
-            return true;
-        }
-        if self.s.filename_glob_patterns.iter().any(|g| glob_match(g, name)) {
-            return true;
-        }
-        let p = normalize_path(path);
-        if BUILTIN_PATH_GLOBS.iter().any(|g| glob_match(g, &p))
-            || self.s.path_glob_patterns.iter().any(|g| glob_match(&normalize_path(g), &p))
-        {
-            return true;
-        }
-        if is_dir && self.folders.iter().any(|f| p == *f || (p.starts_with(f.as_str()) && p.as_bytes().get(f.len()) == Some(&b'/'))) {
-            return true;
-        }
-        false
+        // Called for every entry of every walk: compiled globs, scratch
+        // buffers instead of fresh strings, cheap tests first.
+        SCRATCH.with(|s| {
+            let (lname, p) = &mut *s.borrow_mut();
+            lower_into(name, lname);
+            // A temp word is a word component; a name holding none of them
+            // as a substring has none.
+            let temp_word = || ["cache", "log", "temp", "tmp"].iter().any(|w| lname.contains(w)) && word_components(name).any(|w| TEMP_WORDS.iter().any(|t| t.eq_ignore_ascii_case(w)));
+            if self.s.temp_files && (lname.starts_with("~$") || (is_dir && TEMP_DIR_NAMES.contains(&lname.as_str())) || temp_word()) {
+                return true;
+            }
+            if is_dir && SYSTEM_DIR_NAMES.contains(&lname.as_str()) {
+                return true;
+            }
+            if !is_dir && let Some(e) = ext_of(lname) && self.exts.iter().any(|x| x == e) {
+                return true;
+            }
+            if self.name_globs.iter().any(|g| g.matches(lname)) {
+                return true;
+            }
+            normalize_into(path, p);
+            if self.path_globs.iter().any(|g| g.matches(p)) {
+                return true;
+            }
+            is_dir && self.folders.iter().any(|f| p == f || (p.starts_with(f.as_str()) && p.as_bytes().get(f.len()) == Some(&b'/')))
+        })
     }
 }
 
@@ -277,6 +376,23 @@ fn class(p: &[char], at: usize, c: char) -> Option<(bool, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiled_globs_match_like_glob_match() {
+        assert_eq!(required_literal(&"**/nt_qq/nt_db/**".chars().collect::<Vec<_>>()), "nt_qq/nt_db/");
+        assert_eq!(required_literal(&"[a-c]x*.tmp".chars().collect::<Vec<_>>()), ".tmp");
+        let patterns = ["*.bak", "**/node_modules/**", "**/build", "c:/src/**/*.md", "file?.txt", "[a-c]*.txt", "[!a-c]*.txt", "a[", "a/**/b", "**/nt_qq/nt_db/**", "d:/archive/**", "**"];
+        let texts = [
+            "Report.BAK", "dir/report.bak", "c:/src/app/node_modules/x/y.js", "build", "a/build", "c:/src/a/b/c.md", "file1.txt", "file12.txt", "b.txt", "z.txt", "a[", "a/b",
+            "a/x/y/b", "c:/users/me/nt_qq/nt_db/msg.db", "c:/users/me/nt_qq/nt_db", "d:/archive", "d:/archive/old.zip", "", "Ünïcode/Node_Modules/x",
+        ];
+        for p in patterns {
+            let g = Glob::new(p);
+            for t in texts {
+                assert_eq!(g.matches(&t.to_lowercase()), glob_match(p, t), "{p} vs {t}");
+            }
+        }
+    }
 
     #[test]
     fn globs() {
