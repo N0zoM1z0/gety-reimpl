@@ -107,6 +107,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gy-semantic"
+version = "0.1.0"
+dependencies = [
+ "gy-embed",
+ "gy-host",
+ "gy-vector",
+]
+
+[[package]]
 name = "gy-service"
 version = "0.1.0"
 dependencies = [

@@ -11,6 +11,7 @@ members = [
     "crates/embed",
     "crates/search",
     "crates/vector",
+    "crates/semantic",
     "crates/host",
     "crates/runtime",
     "crates/cli",
@@ -35,6 +36,7 @@ gy-text = { path = "crates/text" }
 gy-embed = { path = "crates/embed" }
 gy-host = { path = "crates/host" }
 gy-vector = { path = "crates/vector" }
+gy-semantic = { path = "crates/semantic" }
 gy-runtime = { path = "crates/runtime" }
 
 [workspace.lints.rust]

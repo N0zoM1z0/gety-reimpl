@@ -1,0 +1,16 @@
+[package]
+name = "gy-semantic"
+description = "Semantic indexing service: chunking, background embedding, vector search, model lifecycle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gy-embed.workspace = true
+gy-vector.workspace = true
+gy-host.workspace = true
+
+[lints]
+workspace = true
