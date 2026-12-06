@@ -184,7 +184,7 @@ pub fn argmax(x: &[f32]) -> Option<(usize, f32)> {
 }
 
 /// The softmax probability of the maximum `max` of `x`: `1 / Σ exp(x − max)`
-/// (computed as [`softmax_row`] computes it).
+/// (computed as `softmax_row` computes it).
 pub fn softmax_peak(x: &[f32], max: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if isa() >= Isa::Avx2 {

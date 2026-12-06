@@ -59,6 +59,11 @@ Against the reference on the synthetic oracle corpus:
 - semantic search with the reference's own model read in place: chunk
   vectors at cosine 0.9976 (median) to the reference's, semantic top-10
   overlap 96 %;
+- snippets: every word the reference highlights is highlighted for 40/41
+  queries (title-only matches get the reference's lead, a whole query
+  phrase one highlight);
+- REST API: the reference's envelope, request fields and answer shapes,
+  PDF page numbers and page ranges included;
 - custom connectors: the reference's published connector packages run
   unchanged.
 
@@ -66,6 +71,26 @@ Against the reference on the synthetic oracle corpus:
 Linux and macOS; `gety-reimpl.exe` is the Windows desktop app. Models
 (multilingual-e5-small, PP-OCRv5) and PDFium are pinned, hash-checked
 downloads fetched on first use.
+
+## Install (Windows)
+
+Download `gety-reimpl-<version>-windows-x64.zip` from the
+[releases](https://github.com/N0zoM1z0/gety-reimpl/releases), unpack it
+anywhere (no installer, nothing written outside the folder and
+`%APPDATA%\gety-reimpl`) and run `gety-reimpl.exe`:
+
+| File | |
+| --- | --- |
+| `gety-reimpl.exe` | the desktop app (tray, `Alt+Space` search window, preview, settings); embeds the host |
+| `gy.exe` | the command line (`gy search …`, `gy status`, `gy serve` for a host without a window) |
+| `gy-service.exe` | optional: `gy-service install` (elevated, once) lets the host read NTFS volumes (MFT + USN journal) without running elevated |
+| `pdfium.dll` | PDF text and page rendering |
+
+The embedding and OCR models (~150 MB) download on first use, checked
+against pinned hashes; `gy assets export/import` moves them to offline
+machines. Linux and macOS: `gy serve` (host, REST, MCP, web UI) from the
+Linux archive or a source build. [docs/usage.md](docs/usage.md) has the
+rest.
 
 ## Workspace
 

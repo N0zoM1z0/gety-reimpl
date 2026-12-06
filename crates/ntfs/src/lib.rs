@@ -4,7 +4,7 @@
 //! * [`usn`] — USN change-journal record parsing.
 //! * [`volume`] — an NTFS volume inside a `Catalog`: build, live updates,
 //!   persisted resume state.
-//! * [`win`] (Windows) — volume enumeration, handle acquisition (direct or
+//! * `win` (Windows) — volume enumeration, handle acquisition (direct or
 //!   through `gy-service`), journal queries and the live journal reader.
 
 pub mod mft;

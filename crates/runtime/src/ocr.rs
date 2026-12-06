@@ -115,7 +115,7 @@ impl OcrEngine {
 }
 
 /// Whether a PDF's fast extraction may have a page without a text layer
-/// (fewer than [`SCANNED_PAGE_CHARS`] non-blank characters): pages are
+/// (fewer than `SCANNED_PAGE_CHARS` (16) non-blank characters): pages are
 /// joined by separators, so a page's range holds just its own text. A text
 /// at the size cap may have lost pages: assume so.
 pub fn has_textless_page(fast: &Extracted, max_bytes: usize) -> bool {

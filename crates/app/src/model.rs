@@ -592,7 +592,7 @@ fn vk_of(p: &str) -> Option<u32> {
 // ---------------------------------------------------------------- PDF pages
 
 /// A PDF preview: where its pages sit in the scrolling body. Pages are
-/// rendered on demand ([`PdfPageBitmap`]) for the ones in view.
+/// rendered on demand (`render::PdfPageBitmap`) for the ones in view.
 #[derive(Clone, Debug)]
 pub struct PdfLayout {
     pub path: String,

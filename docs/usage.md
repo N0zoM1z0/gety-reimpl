@@ -176,7 +176,7 @@ gy connector add ~/Documents --name Docs
 gy connector configure folder_1 --schedule daily --at 03:00   # re-scan on a schedule instead of watching
 gy connector configure folder_1 --schedule default            # back to watching for changes
 gy search "quarterly budget" [-n 20] [--ext pdf,md] [--no-semantic-search] [--match-scope title]
-gy doc get <connector_id> <doc_id>
+gy doc <connector_id> <doc_id> [--page-start N] [--page-end N]   # whole text, or pages of a PDF
 gy status                               # documents, pending, awaiting OCR, semantic progress, errors
 gy index pause [--for 1h|today]         # holds OCR and embeddings; scanning and text extraction go on
 gy index resume
@@ -193,6 +193,29 @@ The profile lives in `%APPDATA%\gety-reimpl` on Windows,
 overrides it. Search
 results, keys and the REST/MCP interfaces follow the reference's, so a
 client written for the reference only needs our URL and key.
+
+### REST API
+
+`gy api add NAME` prints a key (once) and the addresses. Every answer is
+`{"ok": …, "data": …, "error": null | "CODE", "message": …, "ts": …}`:
+
+```bash
+KEY=gy_api_…
+curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"query": "quarterly budget", "limit": 10, "semantic_search": false, "file_extensions": ["pdf"]}' \
+  http://127.0.0.1:31226/api/v1/search                     # data: {length, results, semantic_status, total}
+curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:31226/api/v1/connectors
+curl -s -H "Authorization: Bearer $KEY" \
+  "http://127.0.0.1:31226/api/v1/connectors/folder_1/docs/1a811a?page_start=3&page_end=4"   # data.doc.page_context
+```
+
+Results of PDFs carry `total_pages` and their snippets `page_num`. The
+search body takes the reference's `SearchQuery` fields (`query`, `limit`,
+`semantic_search`, `connector_names_filter`, `folders`,
+`file_extensions`, `match_scopes`, `update_time_filter`, `sort_by`,
+`sort_order`, `max_snippets`, `workspace`); `GET /api/v1/search?query=…`
+and `GET /api/v1/status` are ours. Field-by-field:
+[03-interfaces.md](reverse-engineering/03-interfaces.md).
 
 ### Checking an NTFS volume
 
