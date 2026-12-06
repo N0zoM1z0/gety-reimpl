@@ -21,7 +21,7 @@ unlimited here.
 | | Re-extraction of a document or folder (`doc reindex`, `connector rebuild`) | P4 | done | `gy-host` tests |
 | **Search** | Title matching: case/diacritic folding, prefixes, all-terms rule, pinyin | P1 | done | oracle 41/41 (`compare_title.py`) |
 | | Full-text: OR semantics, prefix terms, CJK, identifier splitting, ranking (BM25 + proximity) | P2 | done | oracle: same documents 41/41, same order 26/41 (`compare.py`), BM25 probe 11/13 |
-| | Snippets (≤ 2) with UTF-16 highlight ranges | P2 | done | oracle: highlighted words agree for 34/41 queries |
+| | Snippets (≤ 2, `max_snippets` up to 10) with UTF-16 highlight ranges, page numbers for PDFs, leads for title-only matches, whole-phrase highlights | P2 | done | oracle: every highlighted reference word highlighted for 40/41 queries; title-only leads byte-identical (13/13) |
 | | Semantic search: chunking, embeddings, vector index | P3 | done; default model multilingual-e5-small, or the reference's installed model read in place | with the reference model: chunk vectors cosine 0.9976 median vs the reference's, semantic sets Jaccard 0.94, semantic top-10 overlap 96 % |
 | | Weighted reciprocal-rank fusion (2.0 / 1.0 / 0.7), `matched_strategies` | P2–P3 | done | 72/72 lists; strategies 41/41 lexical, 34/41 semantic |
 | | Filters: connector, extension, match scope, update time, folder; sort by update time; pagination | P2 | done | `gy-host` tests (scopes, workspaces, time filters, sorting) |
